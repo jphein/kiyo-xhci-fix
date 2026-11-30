@@ -30,13 +30,16 @@ set -u
 POLL_S=3
 KIYO_VID=1532
 KIYO_PID=0e05
-AUTO_DIR="$KIYO_PROJECT_DIR/kernel-patches/crash-evidence/auto-captures"
+AUTO_DIR="${CALL_WATCH_AUTO_DIR:-$KIYO_PROJECT_DIR/kernel-patches/crash-evidence/auto-captures}"
 # Live captures run to hundreds of MB and are the evidence of a crash until
 # classified; they go on disk (project tmp/captures), never on the RAM tmpfs.
 CAPTURE_DIR="${CALL_WATCH_CAPTURE_DIR:-$(kiyo_state_dir captures)}"
-
-mkdir -p "$AUTO_DIR" "$CAPTURE_DIR"
-sudo -n modprobe usbmon 2>/dev/null
+# A capture is classified and restarted once it reaches either cap, so a "call" that never ends (a
+# process holding the camera for days) cannot fill the disk: 11-17 → 11-30 one capture on katana
+# grew to 94 GB at ~7.5 GB/day. Each segment goes through stop_and_classify like a call end, so a
+# crash inside any segment is still kept (gzipped) and its kernel-log window is the segment's.
+CAP_BYTES="${CALL_WATCH_CAP_BYTES:-2147483648}"   # 2 GiB
+CAP_SECS="${CALL_WATCH_CAP_SECS:-14400}"          # 4 h
 
 kiyo_port() {
     # Current sysfs port of the Kiyo (e.g. "2-3" at SS, "1-3" after USB2
@@ -83,6 +86,7 @@ LAST_STATE="IDLE"
 LAST_LINK="unknown"
 CAPTURE_PID=""
 CAPTURE_FILE=""
+CAPTURE_START_EPOCH=""
 CALL_START_LOCAL=""
 CALL_PROV=""
 
@@ -157,7 +161,7 @@ stop_and_classify() {
         ts=$(date -u +%Y%m%dT%H%M%SZ)
         final="$AUTO_DIR/CRASH-${ts}-${crash_count}events.txt"
         mv "$CAPTURE_FILE" "$final"
-        gzip -9 "$final"
+        gzip -1 "$final"   # 2 GiB: 7 s on katana, -9 took 46 s; the stop path must fit TimeoutStopSec
         echo "[$(date +%H:%M:%S)] CALL END — ${crash_count} CRASH EVENT(S) detected — preserved: $(basename ${final}.gz) (${human_size} raw)"
         echo "[$(date +%H:%M:%S)] provenance: ${CALL_PROV}"
         echo "[$(date +%H:%M:%S)] kernel-log failure tail:"
@@ -180,15 +184,36 @@ stop_and_classify() {
     CALL_START_LOCAL=""
 }
 
+# capture_cap_reason: prints "size <bytes>" or "time <secs>" and returns 0 when the running capture
+# has reached a cap; returns 1 otherwise (or when nothing is capturing).
+capture_cap_reason() {
+    [ -z "$CAPTURE_PID" ] && return 1
+    local size age
+    size=$(stat -c %s "$CAPTURE_FILE" 2>/dev/null || echo 0)
+    age=$(( $(date +%s) - ${CAPTURE_START_EPOCH:-$(date +%s)} ))
+    if [ "$size" -ge "$CAP_BYTES" ]; then echo "size ${size} B >= ${CAP_BYTES} B"; return 0; fi
+    if [ "$age" -ge "$CAP_SECS" ]; then echo "time ${age} s >= ${CAP_SECS} s"; return 0; fi
+    return 1
+}
+
+# rotate_if_capped: at a cap, classify the segment through stop_and_classify (kept if a crash fired,
+# deleted if clean) and return 0, so the loop starts a fresh segment on its next poll.
+rotate_if_capped() {
+    local why
+    why=$(capture_cap_reason) || return 1
+    echo "[$(date +%H:%M:%S)] CAPTURE CAP — ${why} — classifying this segment, a new one starts next poll"
+    stop_and_classify
+    CAPTURE_START_EPOCH=""
+    return 0
+}
+
 cleanup_on_exit() {
     [ -n "$CAPTURE_PID" ] && stop_and_classify
     exit 0
 }
-trap cleanup_on_exit TERM INT EXIT
-
-echo "[$(date +%H:%M:%S)] call-watch started — polling Kiyo video nodes every ${POLL_S}s"
-
-while true; do
+# poll_once: one poll of the camera — link-state events, call start (a new capture), call end or a
+# capture at its cap (classified through stop_and_classify). The loop below calls it every POLL_S.
+poll_once() {
     PORT=$(kiyo_port || true)
 
     # Link-state transitions (2026-07-10: camera stranded at USB2 for hours
@@ -217,6 +242,7 @@ while true; do
         comms=${state#ACTIVE:}
         BUS="${PORT%%-*}"
         CALL_START_LOCAL=$(date '+%Y-%m-%d %H:%M:%S')
+        CAPTURE_START_EPOCH=$(date +%s)
         CALL_PROV=$(provenance)
         TS=$(date -u +%Y%m%dT%H%M%SZ)
         CAPTURE_FILE="$CAPTURE_DIR/auto-usbmon-${TS}.txt"
@@ -233,8 +259,23 @@ while true; do
         fi
     elif [[ "$state" == "IDLE" ]] && [[ "$LAST_STATE" == ACTIVE:* ]]; then
         stop_and_classify
+    elif [[ "$state" == ACTIVE:* ]] && rotate_if_capped; then
+        state="IDLE"   # next poll sees ACTIVE after IDLE and starts a fresh segment
     fi
 
     LAST_STATE="$state"
+}
+
+# Tests source the functions above without the loop, the trap or any host change.
+[ "${CALL_WATCH_SOURCE_ONLY:-0}" = 1 ] && return 0
+
+mkdir -p "$AUTO_DIR" "$CAPTURE_DIR"
+sudo -n modprobe usbmon 2>/dev/null
+trap cleanup_on_exit TERM INT EXIT
+
+echo "[$(date +%H:%M:%S)] call-watch started — polling Kiyo video nodes every ${POLL_S}s"
+
+while true; do
+    poll_once
     sleep "$POLL_S"
 done
