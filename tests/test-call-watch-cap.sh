@@ -135,7 +135,7 @@ has "$r" "no poll_once" && bad "no poll_once: the loop body cannot be driven" ||
     has "$r" "b_window=own" && ok "segment B has its own start time and kernel-log window" || bad "window: $(grep b_window <<<"$r")"
     has "$r" "b_after=gone" && ok "B is classified CLEAN: A's crash is outside B's window" || bad "B kept: $r"
 }
-n=$(ls "$d/auto" 2>/dev/null | grep -c '^CRASH-.*\.txt\.gz$')
+n=$(find "$d/auto" -maxdepth 1 -name 'CRASH-*.txt.gz' 2>/dev/null | wc -l)
 [ "$n" = 1 ] && ok "exactly one CRASH-*.txt.gz (segment A's)" || bad "kept $n CRASH files"
 
 echo "T7 the stop path fits the unit's stop timeout"
