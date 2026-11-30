@@ -30,13 +30,10 @@ set -u
 POLL_S=3
 KIYO_VID=1532
 KIYO_PID=0e05
-AUTO_DIR="$KIYO_PROJECT_DIR/kernel-patches/crash-evidence/auto-captures"
+AUTO_DIR="${CALL_WATCH_AUTO_DIR:-$KIYO_PROJECT_DIR/kernel-patches/crash-evidence/auto-captures}"
 # Live captures run to hundreds of MB and are the evidence of a crash until
 # classified; they go on disk (project tmp/captures), never on the RAM tmpfs.
 CAPTURE_DIR="${CALL_WATCH_CAPTURE_DIR:-$(kiyo_state_dir captures)}"
-
-mkdir -p "$AUTO_DIR" "$CAPTURE_DIR"
-sudo -n modprobe usbmon 2>/dev/null
 
 kiyo_port() {
     # Current sysfs port of the Kiyo (e.g. "2-3" at SS, "1-3" after USB2
@@ -184,6 +181,11 @@ cleanup_on_exit() {
     [ -n "$CAPTURE_PID" ] && stop_and_classify
     exit 0
 }
+# Tests source the functions above without the loop, the trap or any host change.
+[ "${CALL_WATCH_SOURCE_ONLY:-0}" = 1 ] && return 0
+
+mkdir -p "$AUTO_DIR" "$CAPTURE_DIR"
+sudo -n modprobe usbmon 2>/dev/null
 trap cleanup_on_exit TERM INT EXIT
 
 echo "[$(date +%H:%M:%S)] call-watch started — polling Kiyo video nodes every ${POLL_S}s"
