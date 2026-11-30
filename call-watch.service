@@ -7,6 +7,10 @@ Type=simple
 ExecStart=/home/jp/Projects/kiyo-xhci-fix/kernel-patches/call-watch.sh
 Restart=always
 RestartSec=5
+# The trap classifies the running capture on stop: at most one 2 GiB segment (the cap), measured
+# on katana 2026-11-30 at ~3 s clean (two greps + the journal read) and ~10 s with crash lines
+# (gzip -1). The 90 s default was outrun by an uncapped 94 GB capture and SIGKILLed the trap.
+TimeoutStopSec=120
 
 [Install]
 WantedBy=default.target

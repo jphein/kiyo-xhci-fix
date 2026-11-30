@@ -161,7 +161,7 @@ stop_and_classify() {
         ts=$(date -u +%Y%m%dT%H%M%SZ)
         final="$AUTO_DIR/CRASH-${ts}-${crash_count}events.txt"
         mv "$CAPTURE_FILE" "$final"
-        gzip -9 "$final"
+        gzip -1 "$final"   # 2 GiB: 7 s on katana, -9 took 46 s; the stop path must fit TimeoutStopSec
         echo "[$(date +%H:%M:%S)] CALL END — ${crash_count} CRASH EVENT(S) detected — preserved: $(basename ${final}.gz) (${human_size} raw)"
         echo "[$(date +%H:%M:%S)] provenance: ${CALL_PROV}"
         echo "[$(date +%H:%M:%S)] kernel-log failure tail:"
@@ -211,16 +211,9 @@ cleanup_on_exit() {
     [ -n "$CAPTURE_PID" ] && stop_and_classify
     exit 0
 }
-# Tests source the functions above without the loop, the trap or any host change.
-[ "${CALL_WATCH_SOURCE_ONLY:-0}" = 1 ] && return 0
-
-mkdir -p "$AUTO_DIR" "$CAPTURE_DIR"
-sudo -n modprobe usbmon 2>/dev/null
-trap cleanup_on_exit TERM INT EXIT
-
-echo "[$(date +%H:%M:%S)] call-watch started — polling Kiyo video nodes every ${POLL_S}s"
-
-while true; do
+# poll_once: one poll of the camera — link-state events, call start (a new capture), call end or a
+# capture at its cap (classified through stop_and_classify). The loop below calls it every POLL_S.
+poll_once() {
     PORT=$(kiyo_port || true)
 
     # Link-state transitions (2026-07-10: camera stranded at USB2 for hours
@@ -271,5 +264,18 @@ while true; do
     fi
 
     LAST_STATE="$state"
+}
+
+# Tests source the functions above without the loop, the trap or any host change.
+[ "${CALL_WATCH_SOURCE_ONLY:-0}" = 1 ] && return 0
+
+mkdir -p "$AUTO_DIR" "$CAPTURE_DIR"
+sudo -n modprobe usbmon 2>/dev/null
+trap cleanup_on_exit TERM INT EXIT
+
+echo "[$(date +%H:%M:%S)] call-watch started — polling Kiyo video nodes every ${POLL_S}s"
+
+while true; do
+    poll_once
     sleep "$POLL_S"
 done
