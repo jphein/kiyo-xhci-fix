@@ -99,9 +99,9 @@ fx="$T/w7"; build "$fx"; head -c 2000 /dev/zero | tr '\0' 'x' > "$fx/state/log";
 [ -f "$fx/state/log.1" ] && [ "$(stat -c %s "$fx/state/log.1")" -eq 2000 ] && ok "rotated (log.1 = 2000 bytes)" || bad "not rotated"
 [ "$(stat -c %s "$fx/state/log")" -lt 1000 ] && ok "fresh log small" || bad "fresh log $(stat -c %s "$fx/state/log") bytes"
 
-echo "W8 default source flipped + rate unforced → corrected"
-fx="$T/w8"; build "$fx"; echo alsa_input.usb-Razer_Inc_Razer_Kiyo_Pro-02.iec958-stereo > "$fx/default_source"; rm "$fx/meta.clock.force-rate"; run_wd "$fx" 1
-grep -q "^set-default-source 71$" "$fx/actions" && ok "default source restored" || bad "actions: $(cat "$fx/actions" 2>/dev/null)"
+echo "W8 in a call: default source flipped + rate unforced → rate corrected, the default source left to the user"
+fx="$T/w8"; build "$fx"; outputs "$fx" "305 71 Zoom"; echo alsa_input.usb-Razer_Inc_Razer_Kiyo_Pro-02.iec958-stereo > "$fx/default_source"; rm "$fx/meta.clock.force-rate"; run_wd "$fx" 1
+grep -q "^set-default-source" "$fx/actions" 2>/dev/null && bad "default source re-pinned: $(cat "$fx/actions")" || ok "default source left to the user"
 [ "$(cat "$fx/meta.clock.force-rate")" = 48000 ] && ok "force-rate 48000" || bad "force-rate $(cat "$fx/meta.clock.force-rate")"
 
 echo "W9 sustained I/O pressure during a call → logged, never a desktop toast (2026-11-09 false alarm)"
@@ -110,6 +110,22 @@ printf 'some avg10=60.00 avg60=60.00 avg300=60.00 total=1\nfull avg10=55.00 avg6
 PSI_IO="$fx/psi" run_wd "$fx" 4
 grep -q "IO pressure full=55 during call" "$fx/state/log" && ok "pressure logged" || bad "pressure not logged: $(tail -3 "$fx/state/log")"
 grep -q "I/O pressure" "$fx/notify" 2>/dev/null && bad "toasted: $(cat "$fx/notify")" || ok "no toast"
+
+echo "W10 no call: the user's own default sink and source stand (JP 2026-12-06: speakers flipped back to the Scarlett)"
+fx="$T/w10"; build "$fx"; echo alsa_output.pci-0000_00_1f.3.analog-stereo > "$fx/default_sink"; echo alsa_input.usb-Razer_Inc_Razer_Kiyo_Pro-02.iec958-stereo > "$fx/default_source"; run_wd "$fx" 3
+grep -q "^set-default-sink" "$fx/actions" 2>/dev/null && bad "default sink re-pinned outside a call: $(cat "$fx/actions")" || ok "default sink left alone"
+grep -q "^set-default-source" "$fx/actions" 2>/dev/null && bad "default source re-pinned outside a call" || ok "default source left alone"
+
+echo "W11 in a call too: the user's default sink stands and Signal playback is not moved (JP 2026-12-06 13:5x: 'it should use what I choose')"
+fx="$T/w11"; build "$fx"; outputs "$fx" "306 71 Zoom"; echo alsa_output.pci-0000_00_1f.3.analog-stereo > "$fx/default_sink"
+printf 'Sink Input #410\n\tDriver: PipeWire\n\tSink: 93\n\tProperties:\n\t\tapplication.name = "ringrtc"\n\n' > "$fx/sink_inputs"; run_wd "$fx" 1
+grep -qE "^(set-default-sink|move-sink-input)" "$fx/actions" 2>/dev/null && bad "output overridden in a call: $(cat "$fx/actions")" || ok "output left to the user in a call"
+
+echo "W12 the Scarlett's profile is off: the profile is restored (Mic 1 needs it) but the user's output choice is untouched (xreview #37 r2)"
+fx="$T/w12"; build "$fx"; printf 'Card #61\n\tName: alsa_card.usb-Focusrite_Scarlett_2i2_4th_Gen_S2A4HVU52AA44B-00\n\tActive Profile: Pro Audio\n' > "$fx/cards"
+echo alsa_output.pci-0000_00_1f.3.analog-stereo > "$fx/default_sink"; run_wd "$fx" 2
+grep -q "^set-card-profile 61 HiFi (Line1, Line2, Mic1, Mic2)$" "$fx/actions" 2>/dev/null && ok "profile restored" || bad "profile not restored: $(cat "$fx/actions" 2>/dev/null)"
+grep -qE "^(set-default-sink|move-sink-input)" "$fx/actions" 2>/dev/null && bad "output overridden with the profile: $(cat "$fx/actions")" || ok "output untouched"
 
 echo; echo "fail=$fail"
 [ "$fail" -eq 0 ]

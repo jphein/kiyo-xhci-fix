@@ -41,17 +41,10 @@ pass(){
   quant=$(pw-metadata -n settings 0 clock.force-quantum 2>/dev/null | grep -oE "value:'[0-9]+'" | grep -oE '[0-9]+')
   [ "${rate:-0}" != "$WANT_RATE" ] && act "force-rate ${rate:-0} -> $WANT_RATE" && pw-metadata -n settings 0 clock.force-rate $WANT_RATE >/dev/null
   [ "${quant:-0}" != "$WANT_QUANTUM" ] && act "force-quantum ${quant:-0} -> $WANT_QUANTUM" && pw-metadata -n settings 0 clock.force-quantum $WANT_QUANTUM >/dev/null
-  # 3. defaults
-  local dsink dsrc
-  dsink=$(pactl get-default-sink 2>/dev/null); dsrc=$(pactl get-default-source 2>/dev/null)
-  [[ "$dsink" != *Scarlett*Line1__sink ]] && act "default sink $dsink -> Scarlett" && pactl set-default-sink "$sink"
-  srcname=$(pactl list sources short 2>/dev/null | awk -v i="$src" '$1==i{print $2}')
-  [ "$dsrc" != "$srcname" ] && act "default source $dsrc -> $srcname" && pactl set-default-source "$src"
-  # 4. call streams (ringrtc = Signal) onto the Scarlett
+  # 4. call detection (ringrtc = Signal); playback is never moved
   local incall=0
   while read -r id s; do
-    [ -z "$id" ] && continue; incall=1
-    [ "$s" != "$sink" ] && act "move Signal playback #$id $s -> $sink" && pactl move-sink-input "$id" "$sink" && toast "Signal headphones back on Scarlett"
+    [ -z "$id" ] && continue; incall=1      # a Signal call is a call; its playback stays where JP's default puts it (13:5x)
   done < <(pactl list sink-inputs 2>/dev/null | awk '/^Sink Input/{id=$3} /Sink:/{s=$2} /application.name = "ringrtc"/{sub("#","",id); print id, s}')
   # every call app's mic (was mic-keeper.sh): onto Mic 1 unless it reads a monitor on purpose (screen-share audio)
   local monitors
@@ -66,6 +59,9 @@ pass(){
       /^\tSource:/{s=$2}
       /application.name = /{a=$0; sub(/.*application.name = "/,"",a); sub(/".*/,"",a); app=tolower(a); gsub(/ /,"_",app)}
       END{if (id != "" && app ~ re) print id, s, app}')
+  # 3. defaults: none. JP 2026-12-06 13:4x "every time I switch to my speakers it switched back to my Scarlett
+  #    headphones" and 13:5x "it should not pin like that, it should use what I choose": the watchdog never sets the
+  #    default sink or source, in or out of a call. Playback follows his choice; only call-app MICS are kept on Mic 1.
   # 5. mic stall: Scarlett Mic1 has a consumer but no processing time for 3 passes -> restart wireplumber (max 1/5 min)
   if [ "$incall" = 1 ]; then
     local busy micpat; micpat="Mic1__source"; [ "$MIC_PREF" = kiyo ] && micpat="Kiyo"
