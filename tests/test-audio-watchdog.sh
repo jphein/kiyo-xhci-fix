@@ -121,5 +121,11 @@ fx="$T/w11"; build "$fx"; outputs "$fx" "306 71 Zoom"; echo alsa_output.pci-0000
 printf 'Sink Input #410\n\tDriver: PipeWire\n\tSink: 93\n\tProperties:\n\t\tapplication.name = "ringrtc"\n\n' > "$fx/sink_inputs"; run_wd "$fx" 1
 grep -qE "^(set-default-sink|move-sink-input)" "$fx/actions" 2>/dev/null && bad "output overridden in a call: $(cat "$fx/actions")" || ok "output left to the user in a call"
 
+echo "W12 the Scarlett's profile is off: the profile is restored (Mic 1 needs it) but the user's output choice is untouched (xreview #37 r2)"
+fx="$T/w12"; build "$fx"; printf 'Card #61\n\tName: alsa_card.usb-Focusrite_Scarlett_2i2_4th_Gen_S2A4HVU52AA44B-00\n\tActive Profile: Pro Audio\n' > "$fx/cards"
+echo alsa_output.pci-0000_00_1f.3.analog-stereo > "$fx/default_sink"; run_wd "$fx" 2
+grep -q "^set-card-profile 61 HiFi (Line1, Line2, Mic1, Mic2)$" "$fx/actions" 2>/dev/null && ok "profile restored" || bad "profile not restored: $(cat "$fx/actions" 2>/dev/null)"
+grep -qE "^(set-default-sink|move-sink-input)" "$fx/actions" 2>/dev/null && bad "output overridden with the profile: $(cat "$fx/actions")" || ok "output untouched"
+
 echo; echo "fail=$fail"
 [ "$fail" -eq 0 ]
