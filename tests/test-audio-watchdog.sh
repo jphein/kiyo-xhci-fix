@@ -99,8 +99,8 @@ fx="$T/w7"; build "$fx"; head -c 2000 /dev/zero | tr '\0' 'x' > "$fx/state/log";
 [ -f "$fx/state/log.1" ] && [ "$(stat -c %s "$fx/state/log.1")" -eq 2000 ] && ok "rotated (log.1 = 2000 bytes)" || bad "not rotated"
 [ "$(stat -c %s "$fx/state/log")" -lt 1000 ] && ok "fresh log small" || bad "fresh log $(stat -c %s "$fx/state/log") bytes"
 
-echo "W8 default source flipped + rate unforced → corrected"
-fx="$T/w8"; build "$fx"; echo alsa_input.usb-Razer_Inc_Razer_Kiyo_Pro-02.iec958-stereo > "$fx/default_source"; rm "$fx/meta.clock.force-rate"; run_wd "$fx" 1
+echo "W8 in a call: default source flipped + rate unforced → corrected"
+fx="$T/w8"; build "$fx"; outputs "$fx" "305 71 Zoom"; echo alsa_input.usb-Razer_Inc_Razer_Kiyo_Pro-02.iec958-stereo > "$fx/default_source"; rm "$fx/meta.clock.force-rate"; run_wd "$fx" 1
 grep -q "^set-default-source 71$" "$fx/actions" && ok "default source restored" || bad "actions: $(cat "$fx/actions" 2>/dev/null)"
 [ "$(cat "$fx/meta.clock.force-rate")" = 48000 ] && ok "force-rate 48000" || bad "force-rate $(cat "$fx/meta.clock.force-rate")"
 
@@ -110,6 +110,15 @@ printf 'some avg10=60.00 avg60=60.00 avg300=60.00 total=1\nfull avg10=55.00 avg6
 PSI_IO="$fx/psi" run_wd "$fx" 4
 grep -q "IO pressure full=55 during call" "$fx/state/log" && ok "pressure logged" || bad "pressure not logged: $(tail -3 "$fx/state/log")"
 grep -q "I/O pressure" "$fx/notify" 2>/dev/null && bad "toasted: $(cat "$fx/notify")" || ok "no toast"
+
+echo "W10 no call: the user's own default sink and source stand (JP 2026-12-06: speakers flipped back to the Scarlett)"
+fx="$T/w10"; build "$fx"; echo alsa_output.pci-0000_00_1f.3.analog-stereo > "$fx/default_sink"; echo alsa_input.usb-Razer_Inc_Razer_Kiyo_Pro-02.iec958-stereo > "$fx/default_source"; run_wd "$fx" 3
+grep -q "^set-default-sink" "$fx/actions" 2>/dev/null && bad "default sink re-pinned outside a call: $(cat "$fx/actions")" || ok "default sink left alone"
+grep -q "^set-default-source" "$fx/actions" 2>/dev/null && bad "default source re-pinned outside a call" || ok "default source left alone"
+
+echo "W11 in a call: the default sink is pinned to the Scarlett"
+fx="$T/w11"; build "$fx"; outputs "$fx" "306 71 Zoom"; echo alsa_output.pci-0000_00_1f.3.analog-stereo > "$fx/default_sink"; run_wd "$fx" 1
+grep -q "^set-default-sink 70$" "$fx/actions" 2>/dev/null && ok "default sink pinned in call" || bad "not pinned in call: $(cat "$fx/actions" 2>/dev/null)"
 
 echo; echo "fail=$fail"
 [ "$fail" -eq 0 ]
