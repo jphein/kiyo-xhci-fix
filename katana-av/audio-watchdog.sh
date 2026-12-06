@@ -41,12 +41,6 @@ pass(){
   quant=$(pw-metadata -n settings 0 clock.force-quantum 2>/dev/null | grep -oE "value:'[0-9]+'" | grep -oE '[0-9]+')
   [ "${rate:-0}" != "$WANT_RATE" ] && act "force-rate ${rate:-0} -> $WANT_RATE" && pw-metadata -n settings 0 clock.force-rate $WANT_RATE >/dev/null
   [ "${quant:-0}" != "$WANT_QUANTUM" ] && act "force-quantum ${quant:-0} -> $WANT_QUANTUM" && pw-metadata -n settings 0 clock.force-quantum $WANT_QUANTUM >/dev/null
-  # 3. defaults
-  local dsink dsrc
-  dsink=$(pactl get-default-sink 2>/dev/null); dsrc=$(pactl get-default-source 2>/dev/null)
-  [[ "$dsink" != *Scarlett*Line1__sink ]] && act "default sink $dsink -> Scarlett" && pactl set-default-sink "$sink"
-  srcname=$(pactl list sources short 2>/dev/null | awk -v i="$src" '$1==i{print $2}')
-  [ "$dsrc" != "$srcname" ] && act "default source $dsrc -> $srcname" && pactl set-default-source "$src"
   # 4. call streams (ringrtc = Signal) onto the Scarlett
   local incall=0
   while read -r id s; do
@@ -66,6 +60,16 @@ pass(){
       /^\tSource:/{s=$2}
       /application.name = /{a=$0; sub(/.*application.name = "/,"",a); sub(/".*/,"",a); app=tolower(a); gsub(/ /,"_",app)}
       END{if (id != "" && app ~ re) print id, s, app}')
+  # 3. defaults, only while a call stream exists (JP 2026-12-06: "every time I switch to my speakers it switched back
+  #    to my Scarlett headphones": this block ran every pass and undid his choice outside calls; outside a call his
+  #    defaults stand, the call streams above are routed by name regardless)
+  if [ "$incall" = 1 ]; then
+    local dsink dsrc
+    dsink=$(pactl get-default-sink 2>/dev/null); dsrc=$(pactl get-default-source 2>/dev/null)
+    [[ "$dsink" != *Scarlett*Line1__sink ]] && act "default sink $dsink -> Scarlett (in call)" && pactl set-default-sink "$sink"
+    srcname=$(pactl list sources short 2>/dev/null | awk -v i="$src" '$1==i{print $2}')
+    [ "$dsrc" != "$srcname" ] && act "default source $dsrc -> $srcname (in call)" && pactl set-default-source "$src"
+  fi
   # 5. mic stall: Scarlett Mic1 has a consumer but no processing time for 3 passes -> restart wireplumber (max 1/5 min)
   if [ "$incall" = 1 ]; then
     local busy micpat; micpat="Mic1__source"; [ "$MIC_PREF" = kiyo ] && micpat="Kiyo"
