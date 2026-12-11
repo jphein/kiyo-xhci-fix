@@ -14,7 +14,12 @@ jq_py() { python3 -c "import json,sys; d=json.load(sys.stdin); $1"; }
 
 # ---------- shims: every call is logged to $CALLS ----------
 SHIM="$T/shim"; mkdir -p "$SHIM"
-printf '#!/bin/bash\necho "journalctl $*" >> "$CALLS"\nexit ${FX_JOURNAL_RC:-0}\n' > "$SHIM/journalctl"
+cat > "$SHIM/journalctl" <<'S'
+#!/bin/bash
+echo "journalctl $*" >> "$CALLS"
+case " $* " in *" -n 1 "*) [ -z "${FX_JOURNAL_BLIND:-}" ] && echo "Dec 10 17:14:15 katana kernel: Linux version 7.0.0-38-generic" ;; esac
+exit ${FX_JOURNAL_RC:-0}
+S
 printf '#!/bin/bash\necho "udevadm $*" >> "$CALLS"\necho "udevadm noise on stdout"\n' > "$SHIM/udevadm"
 cat > "$SHIM/id" <<'S'
 #!/bin/bash
@@ -36,7 +41,7 @@ S
 cat > "$SHIM/systemctl" <<'S'
 #!/bin/bash
 echo "systemctl $*" >> "$CALLS"
-[ "$*" = "--user restart wireplumber" ] && echo "systemctl noise on stdout"
+[ "$*" = "--user restart wireplumber" ] && { echo "systemctl noise on stdout"; [ -n "${FX_WP_FAIL:-}" ] && exit 1; }
 [ "$*" = "--user is-active --quiet usb-watchdog.service" ] && { [ -n "${FX_WATCHDOG_DOWN:-}" ] && exit 3; exit 0; }
 exit 0
 S
@@ -127,6 +132,16 @@ fx="$T/f7"; build "$fx"; OUT=$(PATH="$SHIM:$PATH" CALLS="$fx/calls" FIX_ETC="$fx
 [ "$RC" = 0 ] && [ "$(echo "$OUT" | wc -l)" = 1 ] && echo "$OUT" | jq_py 'assert d["ok"] is True' && ! echo "$OUT" | grep -q noise \
     && ok "one line, valid, no subcommand noise" || { bad "noisy --json apply: exit $RC"; echo "$OUT" | head -3; }
 
+echo "F9 fix apply when wireplumber does not restart: exit 0 with an explicit WARNING (state, JSON flag, summary)"
+fx="$T/f9"; build "$fx"; FX_WP_FAIL=1 fix "$fx" --json
+[ "$RC" = 0 ] && echo "$OUT" | jq_py 'w=[x for x in d["actions"] if x["target"]=="wireplumber"]; assert d["ok"] is True and d["warning"] is True and w and w[0]["state"]=="warning"' \
+    && ok "JSON: ok true, warning true, the wireplumber action is a warning" || { bad "wireplumber warning JSON: exit $RC"; echo "$OUT" | head -2; }
+FX_WP_FAIL=1 fix "$fx"
+echo "$OUT" | grep -q "Fixes applied, with a WARNING" && ! echo "$OUT" | grep -q "=== All fixes applied ===" \
+    && ok "text: the summary says WARNING, not 'All fixes applied'" || { bad "wireplumber warning text"; echo "$OUT" | tail -3; }
+fx="$T/f9b"; build "$fx"; fix "$fx" --json
+echo "$OUT" | jq_py 'assert d["warning"] is False' && ok "a clean apply: warning false" || bad "clean apply warning flag"
+
 echo "F8 control characters in a path: the JSON stays valid and the path round-trips"
 fx="$T/f8"; build "$fx"; E="$fx/e"$'\001\014'"tc"; mkdir -p "$E"; : > "$fx/calls"
 OUT=$(PATH="$SHIM:$PATH" CALLS="$fx/calls" FIX_ETC="$E" KIYO_SYSFS="$fx/sys" bash "$ROOT/fix-kiyo-pro.sh" --dry-run --json 2>/dev/null)
@@ -197,6 +212,11 @@ echo "P11 pre-call (real) when the journal cannot be read: not green, precursors
 fx="$T/p11"; build "$fx"; FX_JOURNAL_RC=1 pre "$fx" --json
 [ "$RC" = 1 ] && echo "$OUT" | jq_py 'm=[s["msg"] for s in d["steps"]]; assert d["verdict"]=="not_green" and any("precursors unknown" in x for x in m) and not any("no precursors" in x for x in m)' \
     && ok "failed journal read: not_green, never 'no precursors'" || { bad "failed journal: exit $RC"; echo "$OUT" | head -3; }
+
+echo "P12 pre-call (real) when the kernel journal is invisible (exit 0, no kernel line): not green, unknown"
+fx="$T/p12"; build "$fx"; FX_JOURNAL_BLIND=1 pre "$fx" --json
+[ "$RC" = 1 ] && echo "$OUT" | jq_py 'm=[s["msg"] for s in d["steps"]]; assert d["verdict"]=="not_green" and any("not visible" in x and "precursors unknown" in x for x in m) and not any("no precursors" in x for x in m)' \
+    && ok "a blind journal: not_green, never 'no precursors'" || { bad "blind journal: exit $RC"; echo "$OUT" | head -3; }
 
 echo "P7 pre-call usage"
 fx="$T/p7"; build "$fx"; pre "$fx" --bogus; [ "$RC" = 2 ] && ok "bad flag → exit 2" || bad "bad flag: exit $RC"

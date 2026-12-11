@@ -200,11 +200,16 @@ if [ "$DRY" = 1 ]; then
     say "dry run: no cycle, so no precursor window to read"
 else
     # the journal read is checked on its own: a failed read is "unknown", never "no precursors" (xreview r2 on #38)
+    # and an empty window only counts when the kernel journal is visible at all (positive control: this boot's
+    # newest kernel line; a user who cannot read the system journal gets exit 0 and nothing — xreview r3 on #38)
     JOURNAL=$(journalctl -k --since "$CYCLE_T0" -q 2>/dev/null); jrc=$?
+    KVISIBLE=$(journalctl -k -b -n 1 -q 2>/dev/null)
     PRECURSORS=$(printf '%s\n' "$JOURNAL" \
         | grep -cE "timeout: still [0-9]+ active urbs|Failed to set UVC commit control|HC died" || true)
     if [ "$jrc" -ne 0 ]; then
         bad "could not read the kernel journal (journalctl exit $jrc): precursors unknown — check dmesg before joining"
+    elif [ -z "$KVISIBLE" ]; then
+        bad "the kernel journal is not visible to $(id -un) (no kernel line at all this boot): precursors unknown — check dmesg before joining"
     elif [ "${PRECURSORS:-0}" -eq 0 ]; then
         ok "no precursors during re-enumeration"
     else

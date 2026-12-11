@@ -5,7 +5,9 @@
 #   ./fix-kiyo-pro.sh --dry-run         preview: what each step WOULD do (new / changed / unchanged); writes nothing
 #   ./fix-kiyo-pro.sh --json            apply, then one JSON document of what was done
 #   ./fix-kiyo-pro.sh --dry-run --json  the preview as JSON
-# Exit 0 done (or nothing to do), 1 a step failed, 2 usage or not root for a real apply.
+# Exit 0 done (or nothing to do), 1 a step failed (the run stops there), 2 usage or not root for a real apply.
+# One step is a WARNING, not a failure, as it always was: a WirePlumber restart that fails (exit 0; its action
+# state is "warning" and the summary says so; it picks the rule up at the next login).
 # --dry-run and --json: lexicon#54 interfaces (a mutating tool previews; machine-readable output). For tests,
 # FIX_ETC (default /etc) and KIYO_SYSFS (default /sys) point at a fixture; udevadm, sudo and systemctl resolve
 # through PATH.
@@ -35,7 +37,7 @@ fi
 # under --json, a subcommand's stdout goes to stderr: stdout carries the one document only
 if [ "$JSON" = 1 ]; then exec 3>&2; else exec 3>&1; fi
 
-A_ACTION=(); A_TARGET=(); A_STATE=(); RC=0
+A_ACTION=(); A_TARGET=(); A_STATE=(); RC=0; WARNED=0
 note() {   # note <action> <target> <state> <text line>
     A_ACTION+=("$1"); A_TARGET+=("$2"); A_STATE+=("$3")
     [ "$JSON" = 1 ] || echo "  $4"
@@ -44,8 +46,8 @@ say() { [ "$JSON" = 1 ] || echo "$@"; }
 report() {  # the closing lines, or the one JSON document
     local i sep=""
     if [ "$JSON" = 1 ]; then
-        printf '{"tool":"fix-kiyo-pro","mode":"%s","ok":%s,"actions":[' "$([ "$DRY" = 1 ] && echo dry-run || echo apply)" \
-            "$([ "$RC" = 0 ] && echo true || echo false)"
+        printf '{"tool":"fix-kiyo-pro","mode":"%s","ok":%s,"warning":%s,"actions":[' "$([ "$DRY" = 1 ] && echo dry-run || echo apply)" \
+            "$([ "$RC" = 0 ] && echo true || echo false)" "$([ "$WARNED" = 1 ] && echo true || echo false)"
         for i in "${!A_ACTION[@]}"; do
             printf '%s{"action":"%s","target":%s,"state":"%s"}' "$sep" "${A_ACTION[$i]}" "$(json_str "${A_TARGET[$i]}")" "${A_STATE[$i]}"
             sep=","
@@ -56,7 +58,9 @@ report() {  # the closing lines, or the one JSON document
         if [ "$DRY" = 1 ]; then
             echo "=== Dry run: nothing was changed. Apply with: sudo $0 ==="
         else
-            echo "=== $([ "$RC" = 0 ] && echo 'All fixes applied' || echo 'A step FAILED, and the run stopped there: see above') ==="
+            if [ "$RC" != 0 ]; then echo "=== A step FAILED, and the run stopped there: see above ==="
+            elif [ "$WARNED" = 1 ]; then echo "=== Fixes applied, with a WARNING: WirePlumber did not restart (see above) ==="
+            else echo "=== All fixes applied ==="; fi
             [ "$RC" = 0 ] && echo "NOTE: the kernel quirk takes full effect after a reboot (or: sudo modprobe -r snd-usb-audio && sudo modprobe snd-usb-audio)"
         fi
     fi
@@ -123,8 +127,9 @@ if [ "$DRY" = 1 ]; then
     note restart wireplumber would "would restart jp's wireplumber (systemctl --user restart wireplumber)"
 elif sudo -u jp XDG_RUNTIME_DIR="/run/user/$(id -u jp)" systemctl --user restart wireplumber >&3 2>/dev/null; then
     note restart wireplumber done "restarted wireplumber"
-else   # as before (it was `|| true`): not fatal, it reloads at the next login
-    note restart wireplumber failed "wireplumber restart failed (not fatal: it reloads at the next login)"
+else   # as before (it was `|| true`): not fatal, it reloads at the next login; a WARNING, said as one
+    note restart wireplumber warning "WARNING: wireplumber did not restart (not fatal: it picks up the 48 kHz rule at the next login)"
+    WARNED=1
 fi
 
 report
