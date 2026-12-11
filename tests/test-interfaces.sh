@@ -1,0 +1,150 @@
+#!/bin/bash
+# tests/test-interfaces.sh — the --dry-run and --json interfaces of fix-kiyo-pro.sh and pre-call.sh
+# (jphein/kiyo-xhci-fix#20, lexicon#54). Fixture trees + command shims; nothing touches the host.
+# The point of each --dry-run case: the tool reports what it WOULD do and the shims prove it did none of it.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+mkdir -p "$ROOT/tmp"
+T="$(mktemp -d "$ROOT/tmp/interfaces-test.XXXXXX")"; trap 'rm -rf "$T"' EXIT
+fail=0
+ok()  { echo "  [ok]   $1"; }
+bad() { echo "  [FAIL] $1"; fail=$((fail+1)); }
+jq_py() { python3 -c "import json,sys; d=json.load(sys.stdin); $1"; }
+
+# ---------- shims: every call is logged to $CALLS ----------
+SHIM="$T/shim"; mkdir -p "$SHIM"
+for c in udevadm journalctl; do printf '#!/bin/bash\necho "%s $*" >> "$CALLS"\n' "$c" > "$SHIM/$c"; done
+cat > "$SHIM/sudo" <<'S'
+#!/bin/bash
+# sudo [-n] [-u user] [VAR=val ...] cmd ...: log, then run the command (tee writes into the fixture)
+echo "sudo $*" >> "$CALLS"
+while [ $# -gt 0 ]; do case "$1" in -n) shift ;; -u) shift 2 ;; *=*) shift ;; *) break ;; esac; done
+exec "$@"
+S
+cat > "$SHIM/systemctl" <<'S'
+#!/bin/bash
+echo "systemctl $*" >> "$CALLS"
+[ "$*" = "--user is-active --quiet usb-watchdog.service" ] && { [ -n "${FX_WATCHDOG_DOWN:-}" ] && exit 3; exit 0; }
+exit 0
+S
+cat > "$SHIM/fuser" <<'S'
+#!/bin/bash
+echo "fuser $*" >> "$CALLS"; [ -n "${FX_HELD:-}" ]
+S
+cat > "$SHIM/modinfo" <<'S'
+#!/bin/bash
+[ "$1" = "-F" ] && [ "$2" = "srcversion" ] && [ -e "$3" ] && { echo E2EBD0A2BE4DB9E11A6893D; exit 0; }
+exit 1
+S
+cat > "$SHIM/uname" <<'S'
+#!/bin/bash
+[ "${1:-}" = "-r" ] && { echo 7.0.0-38-generic; exit 0; }
+exec /usr/bin/uname "$@"
+S
+chmod +x "$SHIM"/*
+
+build() {   # build <dir>: a sysfs with the Kiyo at 2-1 (SS, autosuspend off), its root port's disable attr, the module
+    local fx="$1" dev
+    mkdir -p "$fx/etc" "$fx/sys/module/uvcvideo" "$fx/lib/modules/7.0.0-38-generic/updates/dkms" "$fx/sys/bus/usb/devices/2-0:1.0/usb2-port1"
+    echo E2EBD0A2BE4DB9E11A6893D > "$fx/sys/module/uvcvideo/srcversion"
+    : > "$fx/lib/modules/7.0.0-38-generic/updates/dkms/uvcvideo.ko.zst"
+    echo 0 > "$fx/sys/bus/usb/devices/2-0:1.0/usb2-port1/disable"
+    dev="$fx/sys/bus/usb/devices/2-1"; mkdir -p "$dev/power" "$dev/2-1:1.0/video4linux/video0"
+    echo 1532 > "$dev/idVendor"; echo 0e05 > "$dev/idProduct"; echo 5000 > "$dev/speed"; echo on > "$dev/power/control"
+    echo 0 > "$dev/avoid_reset_quirk"
+}
+fix() {   # fix <fixture> [args] -> OUT, RC; calls in $fx/calls
+    local fx="$1"; shift; : > "$fx/calls"
+    OUT=$(PATH="$SHIM:$PATH" CALLS="$fx/calls" FIX_ETC="$fx/etc" KIYO_SYSFS="$fx/sys" bash "$ROOT/fix-kiyo-pro.sh" "$@" 2>&1); RC=$?
+}
+pre() {   # pre <fixture> [args] -> OUT, RC
+    local fx="$1"; shift; : > "$fx/calls"
+    OUT=$(PATH="$SHIM:$PATH" CALLS="$fx/calls" KIYO_SYSFS="$fx/sys" PRECALL_MODULES="$fx/lib/modules" PRECALL_MODINFO=modinfo \
+          PRECALL_SLEEP_OFF=0 PRECALL_SLEEP_ON=0 bash "$ROOT/pre-call.sh" "$@" 2>&1); RC=$?
+}
+tree_sum() { find "$1/etc" "$1/sys" -type f -exec sha256sum {} + 2>/dev/null | sort | sha256sum; }
+
+echo "F1 fix --dry-run on an empty /etc: says new for both files, writes NOTHING, runs nothing"
+fx="$T/f1"; build "$fx"; before=$(tree_sum "$fx"); fix "$fx" --dry-run
+[ "$RC" = 0 ] && ok "exit 0" || bad "exit $RC"
+echo "$OUT" | grep -q "would write $fx/etc/modprobe.d/razer-kiyo-pro.conf (new)" && echo "$OUT" | grep -q "would write $fx/etc/udev/rules.d/99-kiyo-pro-no-cascade.rules (new)" \
+    && ok "both files: would write (new)" || { bad "dry-run plan lines"; echo "$OUT" | sed 's/^/        /'; }
+echo "$OUT" | grep -q "would set avoid_reset_quirk=1 on 2-1 (now 0)" && ok "the connected camera: would set the quirk" || bad "sysfs plan line"
+[ "$(tree_sum "$fx")" = "$before" ] && ok "fixture unchanged (no file written, no sysfs write)" || bad "dry run CHANGED the fixture"
+[ ! -s "$fx/calls" ] && ok "no udevadm, no sudo, no systemctl ran" || { bad "dry run ran commands:"; sed 's/^/        /' "$fx/calls"; }
+
+echo "F2 fix apply on the fixture: both files written, quirk set, udev reloaded, wireplumber restarted"
+fx="$T/f2"; build "$fx"; fix "$fx"
+[ "$RC" = 0 ] && ok "exit 0" || { bad "exit $RC"; echo "$OUT" | sed 's/^/        /'; }
+grep -q "quirk_flags=0x4000001" "$fx/etc/modprobe.d/razer-kiyo-pro.conf" && grep -q 'ATTR{avoid_reset_quirk}="1"' "$fx/etc/udev/rules.d/99-kiyo-pro-no-cascade.rules" \
+    && ok "modprobe conf and udev rule written with their content" || bad "files missing or wrong"
+[ "$(cat "$fx/sys/bus/usb/devices/2-1/avoid_reset_quirk")" = 1 ] && ok "avoid_reset_quirk=1 on 2-1" || bad "sysfs quirk not set"
+grep -q "^udevadm control --reload-rules" "$fx/calls" && grep -q "systemctl --user restart wireplumber" "$fx/calls" \
+    && ok "udevadm reload and the wireplumber restart ran" || { bad "apply commands:"; sed 's/^/        /' "$fx/calls"; }
+fix "$fx" --dry-run
+echo "$OUT" | grep -q "razer-kiyo-pro.conf (unchanged)" && echo "$OUT" | grep -q "avoid_reset_quirk already 1 on 2-1" \
+    && ok "a second dry run says unchanged / already 1" || bad "idempotence lines"
+
+echo "F3 fix --dry-run --json: one JSON document, mode dry-run, nothing ran"
+fx="$T/f3"; build "$fx"; echo "old" > "$fx/etc/x"; mkdir -p "$fx/etc/modprobe.d"; echo "options other" > "$fx/etc/modprobe.d/razer-kiyo-pro.conf"; fix "$fx" --dry-run --json
+echo "$OUT" | jq_py 'a={x["target"].rsplit("/",1)[-1]:x["state"] for x in d["actions"]}; assert d["tool"]=="fix-kiyo-pro" and d["mode"]=="dry-run" and d["ok"] is True and a["razer-kiyo-pro.conf"]=="changed" and a["99-kiyo-pro-no-cascade.rules"]=="new" and a["2-1"]=="would" and a["udev-rules"]=="would" and a["wireplumber"]=="would"' \
+    && ok "JSON: changed / new / would for each action" || { bad "dry-run JSON"; echo "$OUT" | head -3; }
+[ ! -s "$fx/calls" ] && [ "$(cat "$fx/etc/modprobe.d/razer-kiyo-pro.conf")" = "options other" ] && ok "and still nothing changed" || bad "--dry-run --json changed something"
+
+echo "F4 fix --json apply, camera absent: JSON mode apply, the sysfs step says absent"
+fx="$T/f4"; build "$fx"; rm -rf "$fx/sys/bus/usb/devices/2-1"; fix "$fx" --json
+echo "$OUT" | jq_py 'assert d["mode"]=="apply" and d["ok"] is True and any(x["action"]=="sysfs" and x["state"]=="absent" for x in d["actions"])' \
+    && ok "JSON apply; camera absent recorded" || { bad "apply JSON"; echo "$OUT" | head -3; }
+
+echo "F5 fix: a real apply needs root; usage errors"
+OUT=$(PATH="$SHIM:$PATH" CALLS=/dev/null bash "$ROOT/fix-kiyo-pro.sh" 2>&1); RC=$?
+if [ "$(id -u)" != 0 ]; then [ "$RC" = 2 ] && echo "$OUT" | grep -q "apply needs root" && ok "non-root apply on /etc refused (exit 2)" || bad "non-root apply: exit $RC"; else ok "(skipped: running as root)"; fi
+fx="$T/f5"; build "$fx"; fix "$fx" --bogus; [ "$RC" = 2 ] && ok "bad flag → exit 2" || bad "bad flag: exit $RC"
+
+echo "P1 pre-call --dry-run on a healthy fixture: green, the port is NOT cycled"
+fx="$T/p1"; build "$fx"; pre "$fx" --dry-run
+[ "$RC" = 0 ] && ok "exit 0" || { bad "exit $RC"; echo "$OUT" | sed 's/^/        /'; }
+echo "$OUT" | grep -q "would cycle 2-1" && echo "$OUT" | grep -q "DRY RUN GREEN" && ok "says it would cycle 2-1; DRY RUN GREEN" || bad "dry-run lines"
+! grep -q "tee" "$fx/calls" && [ "$(cat "$fx/sys/bus/usb/devices/2-0:1.0/usb2-port1/disable")" = 0 ] \
+    && ok "no tee to the disable attr; it still reads 0" || { bad "the port was touched:"; sed 's/^/        /' "$fx/calls"; }
+! grep -q "^journalctl" "$fx/calls" && ok "no precursor read (no cycle, no window)" || bad "journalctl ran in a dry run"
+
+echo "P2 pre-call (real mode) on the same fixture: the port IS cycled (1 then 0), journal read"
+fx="$T/p2"; build "$fx"; pre "$fx"
+[ "$RC" = 0 ] && ok "exit 0" || { bad "exit $RC"; echo "$OUT" | sed 's/^/        /'; }
+[ "$(grep -c "tee $fx/sys/bus/usb/devices/2-0:1.0/usb2-port1/disable" "$fx/calls")" = 2 ] && grep -q "^journalctl -k" "$fx/calls" \
+    && ok "two writes to the disable attr; journal read" || { bad "real mode calls:"; sed 's/^/        /' "$fx/calls"; }
+
+echo "P3 pre-call --dry-run --json: green JSON, mode dry-run, the port and speed reported"
+fx="$T/p3"; build "$fx"; pre "$fx" --dry-run --json
+echo "$OUT" | jq_py 'assert d["tool"]=="pre-call" and d["mode"]=="dry-run" and d["verdict"]=="green" and d["port"]=="2-1" and d["speed"]=="5000" and any("would cycle 2-1" in s["msg"] for s in d["steps"])' \
+    && ok "JSON verdict green, port 2-1, speed 5000" || { bad "dry-run JSON"; echo "$OUT" | head -3; }
+[ "$(echo "$OUT" | wc -l)" = 1 ] && ok "only the JSON line on stdout" || bad "text mixed into --json"
+
+echo "P4 pre-call --dry-run --json when the camera is held: not_green, exit 1, nothing cycled"
+fx="$T/p4"; build "$fx"; FX_HELD=1 pre "$fx" --dry-run --json
+[ "$RC" = 1 ] && echo "$OUT" | jq_py 'assert d["verdict"]=="not_green" and any(s["status"]=="fail" and "holding the camera" in s["msg"] for s in d["steps"])' \
+    && ok "held camera: not_green, the fail named" || { bad "held camera: exit $RC"; echo "$OUT" | head -3; }
+! grep -q "tee" "$fx/calls" && ok "nothing cycled" || bad "a held camera was cycled"
+
+echo "P4b pre-call (real mode) when the camera is held: stops before the cycle (a held camera's stream would die)"
+fx="$T/p4b"; build "$fx"; FX_HELD=1 pre "$fx"
+[ "$RC" = 1 ] && ! grep -q "tee" "$fx/calls" && [ "$(cat "$fx/sys/bus/usb/devices/2-0:1.0/usb2-port1/disable")" = 0 ] \
+    && ok "held: exit 1, the port never written" || { bad "held camera in real mode: exit $RC"; sed 's/^/        /' "$fx/calls"; }
+
+echo "P5 pre-call --json, camera absent, watchdog down: not_green with both fails, port empty"
+fx="$T/p5"; build "$fx"; rm -rf "$fx/sys/bus/usb/devices/2-1"; FX_WATCHDOG_DOWN=1 pre "$fx" --json
+[ "$RC" = 1 ] && echo "$OUT" | jq_py 'f=[s["msg"] for s in d["steps"] if s["status"]=="fail"]; assert d["verdict"]=="not_green" and d["port"]=="" and any("usb-watchdog" in m for m in f) and any("not found" in m for m in f)' \
+    && ok "two fails recorded, port empty" || { bad "absent camera JSON: exit $RC"; echo "$OUT" | head -3; }
+
+echo "P6 pre-call --dry-run on a USB2-fallback camera: warns it would retrain, still never cycles"
+fx="$T/p6"; build "$fx"; echo 480 > "$fx/sys/bus/usb/devices/2-1/speed"; pre "$fx" --dry-run
+[ "$RC" = 1 ] && echo "$OUT" | grep -q "would cycle the HS-side port" && ! grep -q tee "$fx/calls" \
+    && ok "USB2: the retrain is only described; exit 1 (speed 480 is a fail)" || { bad "USB2 dry run: exit $RC"; echo "$OUT" | sed 's/^/        /'; }
+
+echo "P7 pre-call usage"
+fx="$T/p7"; build "$fx"; pre "$fx" --bogus; [ "$RC" = 2 ] && ok "bad flag → exit 2" || bad "bad flag: exit $RC"
+
+echo; echo "fail=$fail"
+[ "$fail" -eq 0 ]

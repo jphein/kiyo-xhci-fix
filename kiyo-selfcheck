@@ -35,18 +35,42 @@ PORT_BLOCK_UNIT="${SELFCHECK_PORT_BLOCK_UNIT:-usb3-no-lpm}"
 HOST="${SELFCHECK_HOST:-$(hostname)}"
 
 LOG_MODE=0
+JSON=0   # --json: one JSON document on stdout instead of the lines (lexicon#54 interfaces: machine-readable output)
+USAGE="usage: kiyo-selfcheck [--log | --json]   (read-only: it measures, it never changes the host)"
 case "${1:-}" in
     --log) LOG_MODE=1 ;;
+    --json) JSON=1 ;;
     "") ;;
-    -h|--help) echo "usage: kiyo-selfcheck [--log]"; exit 2 ;;
-    *) echo "usage: kiyo-selfcheck [--log]" >&2; exit 2 ;;
+    -h|--help) echo "$USAGE"; exit 2 ;;
+    *) echo "$USAGE" >&2; exit 2 ;;
 esac
+[ $# -le 1 ] || { echo "$USAGE" >&2; exit 2; }
 
 FAILS=0; WARNS=0; PASSES=0
-pass() { PASSES=$((PASSES+1)); printf 'PASS  %-22s %s\n' "$1" "$2"; }
-warn() { WARNS=$((WARNS+1));   printf 'WARN  %-22s %s\n' "$1" "$2"; }
-fail() { FAILS=$((FAILS+1));   printf 'FAIL  %-22s %s\n' "$1" "$2"; }
-info() {                       printf 'info  %-22s %s\n' "$1" "$2"; }
+R_STATUS=(); R_NAME=(); R_DETAIL=()
+record() { R_STATUS+=("$1"); R_NAME+=("$2"); R_DETAIL+=("$3"); }
+pass() { PASSES=$((PASSES+1)); record pass "$1" "$2"; [ "$JSON" = 1 ] || printf 'PASS  %-22s %s\n' "$1" "$2"; }
+warn() { WARNS=$((WARNS+1));   record warn "$1" "$2"; [ "$JSON" = 1 ] || printf 'WARN  %-22s %s\n' "$1" "$2"; }
+fail() { FAILS=$((FAILS+1));   record fail "$1" "$2"; [ "$JSON" = 1 ] || printf 'FAIL  %-22s %s\n' "$1" "$2"; }
+info() {                       record info "$1" "$2"; [ "$JSON" = 1 ] || printf 'info  %-22s %s\n' "$1" "$2"; }
+say()  { [ "$JSON" = 1 ] || echo "$@"; }   # the header, the blank line and the RESULT line: text mode only
+json_str() {   # a JSON string literal: backslash, quote and control characters escaped
+    local s=$1
+    s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}
+    printf '"%s"' "$s"
+}
+emit_json() {  # emit_json <exit code of run_checks>
+    local i verdict=pass sep=""
+    [ "$WARNS" -gt 0 ] && verdict=warn
+    [ "$1" -ne 0 ] && verdict=fail
+    printf '{"tool":"kiyo-selfcheck","host":%s,"kernel":%s,"verdict":"%s","passes":%d,"warns":%d,"fails":%d,"checks":[' \
+        "$(json_str "$HOST")" "$(json_str "$(uname -r)")" "$verdict" "$PASSES" "$WARNS" "$FAILS"
+    for i in "${!R_STATUS[@]}"; do
+        printf '%s{"status":"%s","name":%s,"detail":%s}' "$sep" "${R_STATUS[$i]}" "$(json_str "${R_NAME[$i]}")" "$(json_str "${R_DETAIL[$i]}")"
+        sep=","
+    done
+    printf ']}\n'
+}
 
 _modinfo() {
     if command -v modinfo >/dev/null 2>&1; then modinfo "$@"; else /usr/sbin/modinfo "$@"; fi
@@ -68,7 +92,7 @@ run_checks() {
     local kver kmajor
     kver="$(uname -r)"
     kmajor="${kver%%.*}"
-    echo "kiyo-selfcheck  host=$HOST  kernel=$kver  $(date '+%Y-%m-%d %H:%M:%S %Z')"
+    say "kiyo-selfcheck  host=$HOST  kernel=$kver  $(date '+%Y-%m-%d %H:%M:%S %Z')"
 
     # ---- 1. DKMS module for the running kernel, and is it the one loaded? ----
     local ko ondisk loaded
@@ -231,15 +255,20 @@ run_checks() {
         pass "capture-dir" "$cdir ($fstype)"
     fi
 
-    echo
+    say
     if [ "$FAILS" -gt 0 ]; then
-        echo "RESULT: FAIL ($FAILS failed, $WARNS warnings, $PASSES passed)"
+        say "RESULT: FAIL ($FAILS failed, $WARNS warnings, $PASSES passed)"
         return 1
     fi
-    echo "RESULT: PASS ($PASSES passed, $WARNS warnings)"
+    say "RESULT: PASS ($PASSES passed, $WARNS warnings)"
     return 0
 }
 
+if [ "$JSON" -eq 1 ]; then
+    run_checks; rc=$?   # same checks, same exit code; the records become one JSON document
+    emit_json "$rc"
+    exit "$rc"
+fi
 if [ "$LOG_MODE" -eq 0 ]; then
     run_checks
     exit $?
