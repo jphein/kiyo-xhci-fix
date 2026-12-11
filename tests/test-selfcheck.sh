@@ -169,6 +169,30 @@ if [ "$(stat -f -c %T /tmp)" = tmpfs ]; then expect_rc 1 "tmpfs capture dir"; ex
 
 echo "T13 usage"
 run_sc "$T/t1" --bogus; expect_rc 2 "bad flag"
+run_sc "$T/t1" --json --log; expect_rc 2 "--json with --log"
+echo "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "usage" in d["error"]' && ok "--json usage error is a JSON document" || bad "--json usage error: $OUT"
+
+# --json (lexicon#54 interfaces): one JSON document, the same checks and the same exit code as the text run
+jq_py() { python3 -c "import json,sys; d=json.load(sys.stdin); $1"; }
+echo "T14 --json on the all-green tree: parses, verdict pass, counts match the text run, every check named"
+fx="$T/t14"; build_fixture "$fx"; run_sc "$fx"; TEXT_PASSES=$(echo "$OUT" | grep -c '^PASS'); TEXT_RC=$RC
+run_sc "$fx" --json; expect_rc "$TEXT_RC" "--json exit = text exit"
+echo "$OUT" | jq_py 'assert d["tool"]=="kiyo-selfcheck" and d["verdict"] in ("pass","warn") and d["fails"]==0' \
+    && ok "JSON parses; verdict ${TEXT_RC}→pass/warn; 0 fails" || { bad "JSON on the green tree"; echo "$OUT" | head -3; }
+[ "$(echo "$OUT" | jq_py 'print(d["passes"], sum(1 for c in d["checks"] if c["status"]=="pass"))')" = "$TEXT_PASSES $TEXT_PASSES" ] \
+    && ok "passes = $TEXT_PASSES, as many as the text run's PASS lines" || bad "pass count differs from the text run"
+echo "$OUT" | jq_py 'assert all(c["name"] and c["status"] in ("pass","warn","fail","info") and "detail" in c for c in d["checks"])' \
+    && ok "every check has status, name, detail" || bad "a check record is incomplete"
+[ "$(echo "$OUT" | wc -l)" = 1 ] && ! echo "$OUT" | grep -q '^PASS\|^RESULT' && ok "only the JSON line on stdout" || bad "text lines mixed into --json"
+echo "T14b --json on a failing tree: verdict fail, exit 1, the failing check named"
+fx="$T/t14b"; build_fixture "$fx"; echo "inactive enabled" > "$fx/units/user/call-watch"; run_sc "$fx" --json
+expect_rc 1 "--json FAIL"
+echo "$OUT" | jq_py 'assert d["verdict"]=="fail" and d["fails"]>=1 and any(c["status"]=="fail" and c["name"]=="unit[call-watch]" for c in d["checks"])' \
+    && ok "verdict fail, unit[call-watch] is the fail" || { bad "JSON on the failing tree"; echo "$OUT" | head -3; }
+echo "T14c --json escapes quotes, backslashes and tabs (the host name round-trips exactly)"
+fx="$T/t14c"; build_fixture "$fx"; ODD=$'ka"ta\\na\tx\001y\014z'; SELFCHECK_HOST="$ODD" run_sc "$fx" --json
+[ "$(echo "$OUT" | jq_py 'sys.stdout.write(d["host"])')" = "$ODD" ] && ok "host with a quote, a backslash and a tab survives" \
+    || { bad "JSON escaping"; echo "$OUT" | head -2; }
 
 echo; echo "fail=$fail"
 [ "$fail" -eq 0 ]

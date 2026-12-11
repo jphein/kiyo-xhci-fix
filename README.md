@@ -66,7 +66,9 @@ Note: The runtime quirk only applies to devices enumerated **after** it's set. T
 The cheapest mitigation found so far: start every call from a **freshly enumerated** camera.
 
 ```bash
-./pre-call.sh    # run before joining; exit 0 = green light
+./pre-call.sh              # run before joining; exit 0 = green light
+./pre-call.sh --dry-run    # every check, but NO port cycle: says what it would do (safe while the camera is in use)
+./pre-call.sh --json       # one JSON document: {"tool","mode","verdict":"green|not_green","port","speed","steps":[…]}
 ```
 
 Both real-world v8.1 failures (2026-05-30, 2026-06-06) involved long-lived camera state, while the first clean 61-minute real-world call (2026-06-10) started minutes after a fresh enumeration — consistent with accumulated firmware state being the underlying destabilizer. The script verifies the patched DKMS module and watchdog are live, port-cycles the camera (refusing if `/dev/video0` is held), fixes the **USB2-fallback trap** — a link cycle doesn't always retrain SuperSpeed, so check `speed=5000`, not just presence — and confirms no precursors fired during the dance. Evidence and the confound caveat: [`kernel-patches/crash-evidence/2026-06-10-v8.1-clean-call/RESULTS.md`](kernel-patches/crash-evidence/2026-06-10-v8.1-clean-call/RESULTS.md).
@@ -202,6 +204,7 @@ The DKMS module, the optional port-level LPM block and `~/.config/usb-watchdog.c
 
 ```bash
 ./kiyo-selfcheck            # PASS/FAIL/WARN per layer, exit 1 on any FAIL
+./kiyo-selfcheck --json     # the same checks and exit code as one JSON document (read-only: there is nothing to dry-run)
 ./install-selfcheck.sh      # user timer: 3 min after every boot + daily, --log mode
 ```
 Checks: DKMS module for the running kernel and loaded srcversion; a DKMS build
@@ -361,8 +364,8 @@ bash kernel-patches/install-watchdog.sh
 | `usb-watchdog-sudoers` | Targeted sudoers rules for watchdog |
 | `reset-camera.sh` | One-shot manual recovery script |
 | `revive-kiyo.sh` | Revive a firmware-locked Kiyo via software USB port-cycle (no physical replug); verifies SuperSpeed after revival and retrains on USB2 fallback — EXPERIMENTAL (2026-05-30) |
-| `pre-call.sh` | Pre-call stability ritual — fresh enumeration + SuperSpeed/module/watchdog verification (2026-06-10) |
-| `fix-kiyo-pro.sh` | All-in-one fix installer (quirk + udev + WirePlumber) |
+| `pre-call.sh` | Pre-call stability ritual — fresh enumeration + SuperSpeed/module/watchdog verification (2026-06-10); `--dry-run` (no port cycle), `--json` |
+| `fix-kiyo-pro.sh` | All-in-one fix installer (quirk + udev + WirePlumber); `--dry-run` previews each step (new / changed / unchanged) and writes nothing, `--json`; a real apply needs root |
 | `kernel-patches/0000-cover-letter.txt` | Original cover letter from the first send (legacy reference) |
 | `kernel-patches/v8-0000-cover-letter.patch` | v8.1 cover letter for the next LKML send |
 | `kernel-patches/v8-0001-…CTRL_THROTTLE…patch` | v8.1 patch 1/2: layered CTRL_THROTTLE quirk |
