@@ -10,22 +10,30 @@
 # FIX_ETC (default /etc) and KIYO_SYSFS (default /sys) point at a fixture; udevadm, sudo and systemctl resolve
 # through PATH.
 set -u
-DRY=0; JSON=0
+# shellcheck source=lib/kiyo-json.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/kiyo-json.sh"
+DRY=0; JSON=0; BAD=""
 USAGE="usage: fix-kiyo-pro.sh [--dry-run] [--json]"
 for a in "$@"; do
     case "$a" in
         --dry-run) DRY=1 ;;
         --json) JSON=1 ;;
-        -h|--help) echo "$USAGE"; exit 2 ;;
-        *) echo "$USAGE" >&2; exit 2 ;;
+        *) BAD=${BAD:-$a} ;;   # -h/--help included: usage, exit 2
     esac
 done
+stop_early() {   # stop_early <message>: before anything ran; a JSON document under --json
+    if [ "$JSON" = 1 ]; then json_error fix-kiyo-pro "$1"; else echo "$1" >&2; fi
+    exit 2
+}
+[ -z "$BAD" ] || stop_early "$USAGE"
 ETC=${FIX_ETC:-/etc}
 SYSFS=${KIYO_SYSFS:-/sys}
 KIYO_VID=1532; KIYO_PID=0e05
 if [ "$DRY" = 0 ] && [ "$ETC" = /etc ] && [ "$(id -u)" != 0 ]; then
-    echo "apply needs root: sudo $0 $*  (or preview with --dry-run)" >&2; exit 2
+    stop_early "apply needs root: sudo $0 $*  (or preview with --dry-run)"
 fi
+# under --json, a subcommand's stdout goes to stderr: stdout carries the one document only
+if [ "$JSON" = 1 ]; then exec 3>&2; else exec 3>&1; fi
 
 A_ACTION=(); A_TARGET=(); A_STATE=(); RC=0
 note() {   # note <action> <target> <state> <text line>
@@ -33,10 +41,28 @@ note() {   # note <action> <target> <state> <text line>
     [ "$JSON" = 1 ] || echo "  $4"
 }
 say() { [ "$JSON" = 1 ] || echo "$@"; }
-json_str() {
-    local s=$1
-    s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}
-    printf '"%s"' "$s"
+report() {  # the closing lines, or the one JSON document
+    local i sep=""
+    if [ "$JSON" = 1 ]; then
+        printf '{"tool":"fix-kiyo-pro","mode":"%s","ok":%s,"actions":[' "$([ "$DRY" = 1 ] && echo dry-run || echo apply)" \
+            "$([ "$RC" = 0 ] && echo true || echo false)"
+        for i in "${!A_ACTION[@]}"; do
+            printf '%s{"action":"%s","target":%s,"state":"%s"}' "$sep" "${A_ACTION[$i]}" "$(json_str "${A_TARGET[$i]}")" "${A_STATE[$i]}"
+            sep=","
+        done
+        printf ']}\n'
+    else
+        echo ""
+        if [ "$DRY" = 1 ]; then
+            echo "=== Dry run: nothing was changed. Apply with: sudo $0 ==="
+        else
+            echo "=== $([ "$RC" = 0 ] && echo 'All fixes applied' || echo 'A step FAILED, and the run stopped there: see above') ==="
+            [ "$RC" = 0 ] && echo "NOTE: the kernel quirk takes full effect after a reboot (or: sudo modprobe -r snd-usb-audio && sudo modprobe snd-usb-audio)"
+        fi
+    fi
+}
+abort() {   # abort <action> <target> <text>: a failed step stops the apply here (fail fast, as with the old set -e)
+    note "$1" "$2" failed "FAILED: $3"; RC=1; report; exit 1
 }
 
 write_file() {   # write_file <path> <content>: new / changed / unchanged, written unless --dry-run
@@ -44,10 +70,10 @@ write_file() {   # write_file <path> <content>: new / changed / unchanged, writt
     if [ ! -e "$p" ]; then state=new; elif [ "$(cat "$p")" = "$c" ]; then state=unchanged; else state=changed; fi
     if [ "$DRY" = 1 ]; then note write "$p" "$state" "would write $p ($state)"; return 0; fi
     if [ "$state" = unchanged ]; then note write "$p" unchanged "$p already in place"; return 0; fi
-    if mkdir -p "$(dirname "$p")" && printf '%s\n' "$c" > "$p"; then
+    if mkdir -p "$(dirname "$p")" 2>/dev/null && printf '%s\n' "$c" > "$p" 2>/dev/null; then
         note write "$p" "$state" "wrote $p ($state)"
     else
-        note write "$p" failed "FAILED to write $p"; RC=1
+        abort write "$p" "could not write $p; nothing after it was done"
     fi
 }
 
@@ -66,10 +92,10 @@ write_file "$ETC/udev/rules.d/99-kiyo-pro-no-cascade.rules" "# Prevent Razer Kiy
 ACTION==\"add\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1532\", ATTR{idProduct}==\"0e05\", ATTR{avoid_reset_quirk}=\"1\""
 if [ "$DRY" = 1 ]; then
     note reload udev-rules would "would run: udevadm control --reload-rules"
-elif udevadm control --reload-rules; then
+elif udevadm control --reload-rules >&3; then
     note reload udev-rules done "reloaded udev rules"
 else
-    note reload udev-rules failed "FAILED: udevadm control --reload-rules"; RC=1
+    abort reload udev-rules "udevadm control --reload-rules; nothing after it was done"
 fi
 
 # Layer 3: the same attribute on a camera plugged in now (no reboot needed)
@@ -83,10 +109,10 @@ for dev in "$SYSFS"/bus/usb/devices/*/; do
         note sysfs "$port" unchanged "avoid_reset_quirk already 1 on $port"
     elif [ "$DRY" = 1 ]; then
         note sysfs "$port" would "would set avoid_reset_quirk=1 on $port (now $cur)"
-    elif echo 1 > "$dev/avoid_reset_quirk"; then
+    elif echo 1 2>/dev/null > "$dev/avoid_reset_quirk"; then
         note sysfs "$port" done "set avoid_reset_quirk=1 on $port"
     else
-        note sysfs "$port" failed "FAILED to set avoid_reset_quirk on $port"; RC=1
+        abort sysfs "$port" "could not set avoid_reset_quirk on $port; nothing after it was done"
     fi
 done
 [ "$found" = 0 ] && note sysfs none absent "Kiyo Pro not connected now; the udev rule applies it at the next plug-in"
@@ -95,28 +121,11 @@ done
 say "[4/4] WirePlumber restart (48 kHz audio rule)"
 if [ "$DRY" = 1 ]; then
     note restart wireplumber would "would restart jp's wireplumber (systemctl --user restart wireplumber)"
-elif sudo -u jp XDG_RUNTIME_DIR="/run/user/$(id -u jp)" systemctl --user restart wireplumber 2>/dev/null; then
+elif sudo -u jp XDG_RUNTIME_DIR="/run/user/$(id -u jp)" systemctl --user restart wireplumber >&3 2>/dev/null; then
     note restart wireplumber done "restarted wireplumber"
-else
+else   # as before (it was `|| true`): not fatal, it reloads at the next login
     note restart wireplumber failed "wireplumber restart failed (not fatal: it reloads at the next login)"
 fi
 
-if [ "$JSON" = 1 ]; then
-    sep=""
-    printf '{"tool":"fix-kiyo-pro","mode":"%s","ok":%s,"actions":[' "$([ "$DRY" = 1 ] && echo dry-run || echo apply)" \
-        "$([ "$RC" = 0 ] && echo true || echo false)"
-    for i in "${!A_ACTION[@]}"; do
-        printf '%s{"action":"%s","target":%s,"state":"%s"}' "$sep" "${A_ACTION[$i]}" "$(json_str "${A_TARGET[$i]}")" "${A_STATE[$i]}"
-        sep=","
-    done
-    printf ']}\n'
-else
-    echo ""
-    if [ "$DRY" = 1 ]; then
-        echo "=== Dry run: nothing was changed. Apply with: sudo $0 ==="
-    else
-        echo "=== $([ "$RC" = 0 ] && echo 'All fixes applied' || echo 'A step FAILED: see above') ==="
-        echo "NOTE: the kernel quirk takes full effect after a reboot (or: sudo modprobe -r snd-usb-audio && sudo modprobe snd-usb-audio)"
-    fi
-fi
+report
 exit "$RC"

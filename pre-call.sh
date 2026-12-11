@@ -17,13 +17,19 @@
 #      no precursors fired during the dance
 #
 #   ./pre-call.sh              the ritual (cycles the camera's port)
-#   ./pre-call.sh --dry-run    every check, NO port cycle: steps 4-5 say what they would do, 6 reads the current state
-#   ./pre-call.sh --json       one JSON document instead of the lines (combines with --dry-run)
+#   ./pre-call.sh --dry-run    every check, NO port cycle and no sudo: steps 4-5 say what they would do, 6 reads the
+#                              current state (no intentional change to the host; reads only)
+#   ./pre-call.sh --json       one JSON document on stdout instead of the lines (combines with --dry-run; a usage
+#                              error is a {"tool","error"} document)
 # Exit 0 = green light, join the call. 1 = read the output. 2 = usage.
-# --dry-run and --json: lexicon#54 interfaces. For tests, KIYO_SYSFS (default /sys) and PRECALL_MODULES (default
-# /lib/modules) point at a fixture; sudo, systemctl, fuser, journalctl, uname and modinfo resolve through PATH
-# (modinfo via PRECALL_MODINFO, default /usr/sbin/modinfo, run under sudo -n).
+# The held-camera check (step 3) is best effort: fuser sees the holders at that moment, so a program that opens
+# the camera after it, or a holder fuser cannot see, is not stopped. Close the call app before running this.
+# --dry-run and --json: lexicon#54 interfaces (#20). For tests, KIYO_SYSFS (default /sys) and PRECALL_MODULES
+# (default /lib/modules) point at a fixture; sudo, systemctl, fuser, journalctl, uname and modinfo resolve through
+# PATH (modinfo via PRECALL_MODINFO, default /usr/sbin/modinfo: tried without sudo first).
 set -u
+# shellcheck source=lib/kiyo-json.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/kiyo-json.sh"
 
 KIYO_VID=1532
 KIYO_PID=0e05
@@ -32,14 +38,18 @@ MODULES=${PRECALL_MODULES:-/lib/modules}
 MODINFO=${PRECALL_MODINFO:-/usr/sbin/modinfo}
 FAIL=0; DRY=0; JSON=0
 USAGE="usage: pre-call.sh [--dry-run] [--json]"
+BAD=""
 for a in "$@"; do
     case "$a" in
         --dry-run) DRY=1 ;;
         --json) JSON=1 ;;
-        -h|--help) echo "$USAGE"; exit 2 ;;
-        *) echo "$USAGE" >&2; exit 2 ;;
+        *) BAD=${BAD:-$a} ;;   # -h/--help included: usage, exit 2
     esac
 done
+if [ -n "$BAD" ]; then
+    if [ "$JSON" = 1 ]; then json_error pre-call "$USAGE"; else echo "$USAGE" >&2; fi
+    exit 2
+fi
 
 S_STATUS=(); S_MSG=()
 rec()  { S_STATUS+=("$1"); S_MSG+=("$2"); }
@@ -47,11 +57,6 @@ say()  { rec info "$1"; [ "$JSON" = 1 ] || echo "  $1"; }
 ok()   { rec ok "$1";   [ "$JSON" = 1 ] || echo "  [ok]   $1"; }
 warn() { rec warn "$1"; [ "$JSON" = 1 ] || echo "  [WARN] $1"; }
 bad()  { rec fail "$1"; [ "$JSON" = 1 ] || echo "  [FAIL] $1"; FAIL=1; }
-json_str() {
-    local s=$1
-    s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}
-    printf '"%s"' "$s"
-}
 finish() {   # the verdict (text or JSON), then exit with FAIL
     local i sep=""
     if [ "$JSON" = 1 ]; then
@@ -122,7 +127,10 @@ cycle_port() {
 # --- 1. patched module loaded? -------------------------------------------
 DKMS_KO="$MODULES/$(uname -r)/updates/dkms/uvcvideo.ko.zst"
 LOADED=$(cat "$SYSFS/module/uvcvideo/srcversion" 2>/dev/null)
-ONDISK=$(sudo -n "$MODINFO" -F srcversion "$DKMS_KO" 2>/dev/null)
+ONDISK=$("$MODINFO" -F srcversion "$DKMS_KO" 2>/dev/null)   # a .ko is world-readable: no sudo needed to read it
+if [ -z "$ONDISK" ] && [ -e "$DKMS_KO" ] && [ "$DRY" = 0 ]; then
+    ONDISK=$(sudo -n "$MODINFO" -F srcversion "$DKMS_KO" 2>/dev/null)   # the old path, real runs only
+fi
 if [ -z "$LOADED" ]; then
     bad "uvcvideo not loaded at all"
 elif [ ! -e "$DKMS_KO" ]; then

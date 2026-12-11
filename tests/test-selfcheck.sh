@@ -170,6 +170,7 @@ if [ "$(stat -f -c %T /tmp)" = tmpfs ]; then expect_rc 1 "tmpfs capture dir"; ex
 echo "T13 usage"
 run_sc "$T/t1" --bogus; expect_rc 2 "bad flag"
 run_sc "$T/t1" --json --log; expect_rc 2 "--json with --log"
+echo "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "usage" in d["error"]' && ok "--json usage error is a JSON document" || bad "--json usage error: $OUT"
 
 # --json (lexicon#54 interfaces): one JSON document, the same checks and the same exit code as the text run
 jq_py() { python3 -c "import json,sys; d=json.load(sys.stdin); $1"; }
@@ -189,7 +190,7 @@ expect_rc 1 "--json FAIL"
 echo "$OUT" | jq_py 'assert d["verdict"]=="fail" and d["fails"]>=1 and any(c["status"]=="fail" and c["name"]=="unit[call-watch]" for c in d["checks"])' \
     && ok "verdict fail, unit[call-watch] is the fail" || { bad "JSON on the failing tree"; echo "$OUT" | head -3; }
 echo "T14c --json escapes quotes, backslashes and tabs (the host name round-trips exactly)"
-fx="$T/t14c"; build_fixture "$fx"; ODD=$'ka"ta\\na\tx'; SELFCHECK_HOST="$ODD" run_sc "$fx" --json
+fx="$T/t14c"; build_fixture "$fx"; ODD=$'ka"ta\\na\tx\001y\014z'; SELFCHECK_HOST="$ODD" run_sc "$fx" --json
 [ "$(echo "$OUT" | jq_py 'sys.stdout.write(d["host"])')" = "$ODD" ] && ok "host with a quote, a backslash and a tab survives" \
     || { bad "JSON escaping"; echo "$OUT" | head -2; }
 

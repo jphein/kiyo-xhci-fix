@@ -34,17 +34,25 @@ USER_UNITS="${SELFCHECK_USER_UNITS:-usb-watchdog call-watch scarlett-storm-guard
 PORT_BLOCK_UNIT="${SELFCHECK_PORT_BLOCK_UNIT:-usb3-no-lpm}"
 HOST="${SELFCHECK_HOST:-$(hostname)}"
 
+# shellcheck source=lib/kiyo-json.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/kiyo-json.sh"
+
 LOG_MODE=0
 JSON=0   # --json: one JSON document on stdout instead of the lines (lexicon#54 interfaces: machine-readable output)
 USAGE="usage: kiyo-selfcheck [--log | --json]   (read-only: it measures, it never changes the host)"
-case "${1:-}" in
-    --log) LOG_MODE=1 ;;
-    --json) JSON=1 ;;
-    "") ;;
-    -h|--help) echo "$USAGE"; exit 2 ;;
-    *) echo "$USAGE" >&2; exit 2 ;;
-esac
-[ $# -le 1 ] || { echo "$USAGE" >&2; exit 2; }
+BAD=""
+for a in "$@"; do
+    case "$a" in
+        --log) LOG_MODE=1 ;;
+        --json) JSON=1 ;;
+        *) BAD=${BAD:-$a} ;;   # -h/--help included: usage, exit 2
+    esac
+done
+[ "$LOG_MODE" = 1 ] && [ "$JSON" = 1 ] && BAD="--log with --json"
+if [ -n "$BAD" ]; then
+    if [ "$JSON" = 1 ]; then json_error kiyo-selfcheck "$USAGE"; else echo "$USAGE" >&2; fi
+    exit 2
+fi
 
 FAILS=0; WARNS=0; PASSES=0
 R_STATUS=(); R_NAME=(); R_DETAIL=()
@@ -54,11 +62,6 @@ warn() { WARNS=$((WARNS+1));   record warn "$1" "$2"; [ "$JSON" = 1 ] || printf 
 fail() { FAILS=$((FAILS+1));   record fail "$1" "$2"; [ "$JSON" = 1 ] || printf 'FAIL  %-22s %s\n' "$1" "$2"; }
 info() {                       record info "$1" "$2"; [ "$JSON" = 1 ] || printf 'info  %-22s %s\n' "$1" "$2"; }
 say()  { [ "$JSON" = 1 ] || echo "$@"; }   # the header, the blank line and the RESULT line: text mode only
-json_str() {   # a JSON string literal: backslash, quote and control characters escaped
-    local s=$1
-    s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}
-    printf '"%s"' "$s"
-}
 emit_json() {  # emit_json <exit code of run_checks>
     local i verdict=pass sep=""
     [ "$WARNS" -gt 0 ] && verdict=warn

@@ -14,17 +14,25 @@ jq_py() { python3 -c "import json,sys; d=json.load(sys.stdin); $1"; }
 
 # ---------- shims: every call is logged to $CALLS ----------
 SHIM="$T/shim"; mkdir -p "$SHIM"
-for c in udevadm journalctl; do printf '#!/bin/bash\necho "%s $*" >> "$CALLS"\n' "$c" > "$SHIM/$c"; done
+printf '#!/bin/bash\necho "journalctl $*" >> "$CALLS"\n' > "$SHIM/journalctl"
+printf '#!/bin/bash\necho "udevadm $*" >> "$CALLS"\necho "udevadm noise on stdout"\n' > "$SHIM/udevadm"
+cat > "$SHIM/id" <<'S'
+#!/bin/bash
+[ "$*" = "-u" ] && [ -n "${FX_UID:-}" ] && { echo "$FX_UID"; exit 0; }
+exec /usr/bin/id "$@"
+S
 cat > "$SHIM/sudo" <<'S'
 #!/bin/bash
 # sudo [-n] [-u user] [VAR=val ...] cmd ...: log, then run the command (tee writes into the fixture)
 echo "sudo $*" >> "$CALLS"
 while [ $# -gt 0 ]; do case "$1" in -n) shift ;; -u) shift 2 ;; *=*) shift ;; *) break ;; esac; done
+if [ "$1" = tee ]; then v=$(cat); echo "tee-value $2 $v" >> "$CALLS"; printf '%s\n' "$v" > "$2"; exit 0; fi
 exec "$@"
 S
 cat > "$SHIM/systemctl" <<'S'
 #!/bin/bash
 echo "systemctl $*" >> "$CALLS"
+[ "$*" = "--user restart wireplumber" ] && echo "systemctl noise on stdout"
 [ "$*" = "--user is-active --quiet usb-watchdog.service" ] && { [ -n "${FX_WATCHDOG_DOWN:-}" ] && exit 3; exit 0; }
 exit 0
 S
@@ -56,14 +64,14 @@ build() {   # build <dir>: a sysfs with the Kiyo at 2-1 (SS, autosuspend off), i
 }
 fix() {   # fix <fixture> [args] -> OUT, RC; calls in $fx/calls
     local fx="$1"; shift; : > "$fx/calls"
-    OUT=$(PATH="$SHIM:$PATH" CALLS="$fx/calls" FIX_ETC="$fx/etc" KIYO_SYSFS="$fx/sys" bash "$ROOT/fix-kiyo-pro.sh" "$@" 2>&1); RC=$?
+    OUT=$(PATH="$SHIM:$PATH" CALLS="$fx/calls" FIX_ETC="$fx/etc" KIYO_SYSFS="$fx/sys" bash "$ROOT/fix-kiyo-pro.sh" "$@" 2>"$fx/err"); RC=$?   # stdout only: under --json, noise goes to stderr
 }
 pre() {   # pre <fixture> [args] -> OUT, RC
     local fx="$1"; shift; : > "$fx/calls"
     OUT=$(PATH="$SHIM:$PATH" CALLS="$fx/calls" KIYO_SYSFS="$fx/sys" PRECALL_MODULES="$fx/lib/modules" PRECALL_MODINFO=modinfo \
           PRECALL_SLEEP_OFF=0 PRECALL_SLEEP_ON=0 bash "$ROOT/pre-call.sh" "$@" 2>&1); RC=$?
 }
-tree_sum() { find "$1/etc" "$1/sys" -type f -exec sha256sum {} + 2>/dev/null | sort | sha256sum; }
+tree_sum() { find "$1" -type f ! -name calls ! -name err -exec sha256sum {} + 2>/dev/null | sort | sha256sum; }
 
 echo "F1 fix --dry-run on an empty /etc: says new for both files, writes NOTHING, runs nothing"
 fx="$T/f1"; build "$fx"; before=$(tree_sum "$fx"); fix "$fx" --dry-run
@@ -98,23 +106,44 @@ echo "$OUT" | jq_py 'assert d["mode"]=="apply" and d["ok"] is True and any(x["ac
     && ok "JSON apply; camera absent recorded" || { bad "apply JSON"; echo "$OUT" | head -3; }
 
 echo "F5 fix: a real apply needs root; usage errors"
-OUT=$(PATH="$SHIM:$PATH" CALLS=/dev/null bash "$ROOT/fix-kiyo-pro.sh" 2>&1); RC=$?
-if [ "$(id -u)" != 0 ]; then [ "$RC" = 2 ] && echo "$OUT" | grep -q "apply needs root" && ok "non-root apply on /etc refused (exit 2)" || bad "non-root apply: exit $RC"; else ok "(skipped: running as root)"; fi
+OUT=$(PATH="$SHIM:$PATH" CALLS=/dev/null FX_UID=1000 bash "$ROOT/fix-kiyo-pro.sh" 2>&1); RC=$?
+[ "$RC" = 2 ] && echo "$OUT" | grep -q "apply needs root" && ok "non-root apply on /etc refused (exit 2; uid faked, so never the real apply)" || bad "non-root apply: exit $RC"
+OUT=$(PATH="$SHIM:$PATH" CALLS=/dev/null FX_UID=1000 bash "$ROOT/fix-kiyo-pro.sh" --json 2>/dev/null); RC=$?
+[ "$RC" = 2 ] && echo "$OUT" | jq_py 'assert d["tool"]=="fix-kiyo-pro" and "apply needs root" in d["error"]' && ok "the same under --json: one error document" || bad "non-root --json: exit $RC, $OUT"
 fx="$T/f5"; build "$fx"; fix "$fx" --bogus; [ "$RC" = 2 ] && ok "bad flag → exit 2" || bad "bad flag: exit $RC"
+fix "$fx" --json --bogus; [ "$RC" = 2 ] && echo "$OUT" | jq_py 'assert "usage" in d["error"]' && ok "bad flag under --json: an error document" || bad "bad flag --json: $OUT"
+
+echo "F6 fix apply fails fast: an unwritable modprobe.d stops the run before udev, sysfs and wireplumber"
+fx="$T/f6"; build "$fx"; : > "$fx/etc/modprobe.d"; fix "$fx" --json
+[ "$RC" = 1 ] && echo "$OUT" | jq_py 'assert d["ok"] is False and d["actions"][-1]["state"]=="failed" and len(d["actions"])==1'     && ok "exit 1, ok false, the failed write is the last action" || { bad "fail-fast: exit $RC"; echo "$OUT" | head -2; }
+! grep -q "udevadm\|systemctl" "$fx/calls" && [ "$(cat "$fx/sys/bus/usb/devices/2-1/avoid_reset_quirk")" = 0 ]     && ok "nothing after it ran: no udev reload, no sysfs write, no restart" || { bad "steps ran after a failure:"; sed 's/^/        /' "$fx/calls"; }
+
+echo "F7 fix --json apply with noisy subcommands: stdout is still exactly one JSON document"
+fx="$T/f7"; build "$fx"; OUT=$(PATH="$SHIM:$PATH" CALLS="$fx/calls" FIX_ETC="$fx/etc" KIYO_SYSFS="$fx/sys" bash "$ROOT/fix-kiyo-pro.sh" --json 2>/dev/null); RC=$?
+[ "$RC" = 0 ] && [ "$(echo "$OUT" | wc -l)" = 1 ] && echo "$OUT" | jq_py 'assert d["ok"] is True' && ! echo "$OUT" | grep -q noise \
+    && ok "one line, valid, no subcommand noise" || { bad "noisy --json apply: exit $RC"; echo "$OUT" | head -3; }
+
+echo "F8 control characters in a path: the JSON stays valid and the path round-trips"
+fx="$T/f8"; build "$fx"; E="$fx/e"$'\001\014'"tc"; mkdir -p "$E"; : > "$fx/calls"
+OUT=$(PATH="$SHIM:$PATH" CALLS="$fx/calls" FIX_ETC="$E" KIYO_SYSFS="$fx/sys" bash "$ROOT/fix-kiyo-pro.sh" --dry-run --json 2>/dev/null)
+[ "$(echo "$OUT" | jq_py 'sys.stdout.write(d["actions"][0]["target"])')" = "$E/modprobe.d/razer-kiyo-pro.conf" ] \
+    && ok "a \\001 and a form feed in the path survive" || { bad "control characters broke the JSON"; echo "$OUT" | head -2 | cat -v; }
 
 echo "P1 pre-call --dry-run on a healthy fixture: green, the port is NOT cycled"
-fx="$T/p1"; build "$fx"; pre "$fx" --dry-run
+fx="$T/p1"; build "$fx"; before=$(tree_sum "$fx"); pre "$fx" --dry-run
 [ "$RC" = 0 ] && ok "exit 0" || { bad "exit $RC"; echo "$OUT" | sed 's/^/        /'; }
 echo "$OUT" | grep -q "would cycle 2-1" && echo "$OUT" | grep -q "DRY RUN GREEN" && ok "says it would cycle 2-1; DRY RUN GREEN" || bad "dry-run lines"
 ! grep -q "tee" "$fx/calls" && [ "$(cat "$fx/sys/bus/usb/devices/2-0:1.0/usb2-port1/disable")" = 0 ] \
     && ok "no tee to the disable attr; it still reads 0" || { bad "the port was touched:"; sed 's/^/        /' "$fx/calls"; }
 ! grep -q "^journalctl" "$fx/calls" && ok "no precursor read (no cycle, no window)" || bad "journalctl ran in a dry run"
+[ "$(tree_sum "$fx")" = "$before" ] && ok "the whole fixture is unchanged" || bad "a dry run changed the fixture"
+! grep -q "^sudo" "$fx/calls" && ok "no sudo at all in a dry run" || { bad "sudo ran in a dry run:"; grep "^sudo" "$fx/calls" | sed 's/^/        /'; }
 
 echo "P2 pre-call (real mode) on the same fixture: the port IS cycled (1 then 0), journal read"
 fx="$T/p2"; build "$fx"; pre "$fx"
 [ "$RC" = 0 ] && ok "exit 0" || { bad "exit $RC"; echo "$OUT" | sed 's/^/        /'; }
-[ "$(grep -c "tee $fx/sys/bus/usb/devices/2-0:1.0/usb2-port1/disable" "$fx/calls")" = 2 ] && grep -q "^journalctl -k" "$fx/calls" \
-    && ok "two writes to the disable attr; journal read" || { bad "real mode calls:"; sed 's/^/        /' "$fx/calls"; }
+[ "$(grep "^tee-value $fx/sys/bus/usb/devices/2-0:1.0/usb2-port1/disable" "$fx/calls" | awk '{print $3}' | tr '\n' ' ')" = "1 0 " ] && grep -q "^journalctl -k" "$fx/calls" \
+    && ok "the disable attr got 1 then 0; journal read" || { bad "real mode calls:"; sed 's/^/        /' "$fx/calls"; }
 
 echo "P3 pre-call --dry-run --json: green JSON, mode dry-run, the port and speed reported"
 fx="$T/p3"; build "$fx"; pre "$fx" --dry-run --json
@@ -145,6 +174,7 @@ fx="$T/p6"; build "$fx"; echo 480 > "$fx/sys/bus/usb/devices/2-1/speed"; pre "$f
 
 echo "P7 pre-call usage"
 fx="$T/p7"; build "$fx"; pre "$fx" --bogus; [ "$RC" = 2 ] && ok "bad flag → exit 2" || bad "bad flag: exit $RC"
+pre "$fx" --json --bogus; [ "$RC" = 2 ] && echo "$OUT" | jq_py 'assert d["tool"]=="pre-call" and "usage" in d["error"]' && ok "bad flag under --json: an error document" || bad "pre-call --json bad flag: $OUT"
 
 echo; echo "fail=$fail"
 [ "$fail" -eq 0 ]
