@@ -14,7 +14,7 @@ jq_py() { python3 -c "import json,sys; d=json.load(sys.stdin); $1"; }
 
 # ---------- shims: every call is logged to $CALLS ----------
 SHIM="$T/shim"; mkdir -p "$SHIM"
-printf '#!/bin/bash\necho "journalctl $*" >> "$CALLS"\n' > "$SHIM/journalctl"
+printf '#!/bin/bash\necho "journalctl $*" >> "$CALLS"\nexit ${FX_JOURNAL_RC:-0}\n' > "$SHIM/journalctl"
 printf '#!/bin/bash\necho "udevadm $*" >> "$CALLS"\necho "udevadm noise on stdout"\n' > "$SHIM/udevadm"
 cat > "$SHIM/id" <<'S'
 #!/bin/bash
@@ -26,7 +26,11 @@ cat > "$SHIM/sudo" <<'S'
 # sudo [-n] [-u user] [VAR=val ...] cmd ...: log, then run the command (tee writes into the fixture)
 echo "sudo $*" >> "$CALLS"
 while [ $# -gt 0 ]; do case "$1" in -n) shift ;; -u) shift 2 ;; *=*) shift ;; *) break ;; esac; done
-if [ "$1" = tee ]; then v=$(cat); echo "tee-value $2 $v" >> "$CALLS"; printf '%s\n' "$v" > "$2"; exit 0; fi
+if [ "$1" = tee ]; then
+  v=$(cat); echo "tee-value $2 $v" >> "$CALLS"
+  [ -n "${FX_TEE_FAIL_VALUE:-}" ] && [ "$v" = "$FX_TEE_FAIL_VALUE" ] && exit 1   # that write fails
+  printf '%s\n' "$v" > "$2"; exit 0
+fi
 exec "$@"
 S
 cat > "$SHIM/systemctl" <<'S'
@@ -171,6 +175,28 @@ echo "P6 pre-call --dry-run on a USB2-fallback camera: warns it would retrain, s
 fx="$T/p6"; build "$fx"; echo 480 > "$fx/sys/bus/usb/devices/2-1/speed"; pre "$fx" --dry-run
 [ "$RC" = 1 ] && echo "$OUT" | grep -q "would cycle the HS-side port" && ! grep -q tee "$fx/calls" \
     && ok "USB2: the retrain is only described; exit 1 (speed 480 is a fail)" || { bad "USB2 dry run: exit $RC"; echo "$OUT" | sed 's/^/        /'; }
+
+echo "P8 pre-call (real) with no disable attr: not green, exit 1, never \"fresh enumeration\""
+fx="$T/p8"; build "$fx"; rm -rf "$fx/sys/bus/usb/devices/2-0:1.0"; pre "$fx" --json
+[ "$RC" = 1 ] && echo "$OUT" | jq_py 'm=[s["msg"] for s in d["steps"]]; assert d["verdict"]=="not_green" and any("cannot cycle 2-1" in x for x in m) and not any("fresh enumeration at" in x for x in m)' \
+    && ok "missing attr: not_green, no fresh-enumeration claim" || { bad "missing attr: exit $RC"; echo "$OUT" | head -3; }
+
+echo "P9 pre-call (real) when the disable write fails: not green, and 0 is never written"
+fx="$T/p9"; build "$fx"; FX_TEE_FAIL_VALUE=1 pre "$fx" --json
+[ "$RC" = 1 ] && echo "$OUT" | jq_py 'assert d["verdict"]=="not_green" and any("could not disable 2-1" in s["msg"] for s in d["steps"])' \
+    && ! grep -q "^tee-value .* 0$" "$fx/calls" && ok "failed disable: not_green, no re-enable attempted on a port never disabled" \
+    || { bad "failed disable: exit $RC"; echo "$OUT" | head -3; sed 's/^/        /' "$fx/calls"; }
+
+echo "P10 pre-call (real) when re-enable fails twice: not green, says the port is left disabled"
+fx="$T/p10"; build "$fx"; FX_TEE_FAIL_VALUE=0 pre "$fx" --json
+[ "$RC" = 1 ] && echo "$OUT" | jq_py 'assert d["verdict"]=="not_green" and any("RE-ENABLE 2-1" in s["msg"] for s in d["steps"])' \
+    && [ "$(grep -c "^tee-value .* 0$" "$fx/calls")" = 2 ] && ok "failed re-enable: retried once, then not_green with the fix in the message" \
+    || { bad "failed re-enable: exit $RC"; echo "$OUT" | head -3; sed 's/^/        /' "$fx/calls"; }
+
+echo "P11 pre-call (real) when the journal cannot be read: not green, precursors unknown"
+fx="$T/p11"; build "$fx"; FX_JOURNAL_RC=1 pre "$fx" --json
+[ "$RC" = 1 ] && echo "$OUT" | jq_py 'm=[s["msg"] for s in d["steps"]]; assert d["verdict"]=="not_green" and any("precursors unknown" in x for x in m) and not any("no precursors" in x for x in m)' \
+    && ok "failed journal read: not_green, never 'no precursors'" || { bad "failed journal: exit $RC"; echo "$OUT" | head -3; }
 
 echo "P7 pre-call usage"
 fx="$T/p7"; build "$fx"; pre "$fx" --bogus; [ "$RC" = 2 ] && ok "bad flag → exit 2" || bad "bad flag: exit $RC"

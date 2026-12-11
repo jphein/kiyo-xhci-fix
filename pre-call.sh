@@ -111,14 +111,21 @@ port_disable_path() {
     echo "$SYSFS/bus/usb/devices/${bus}-0:1.0/usb${bus}-port${port}/disable"
 }
 
-cycle_port() {
+cycle_port() {   # 0 only when the port really went off and on again (xreview r2 on #38: a failed or skipped
+                 # cycle read as "fresh enumeration" and could end green)
     local dis
     dis=$(port_disable_path "$1")
-    [ -e "$dis" ] || { warn "no disable attr at $dis"; return 1; }
+    [ -e "$dis" ] || { bad "no disable attr at $dis: cannot cycle $1"; return 1; }
     if [ "$DRY" = 1 ]; then say "dry run: would cycle $1 (write 1, then 0, to $dis)"; return 0; fi
-    echo 1 | sudo -n tee "$dis" >/dev/null
+    if ! echo 1 | sudo -n tee "$dis" >/dev/null 2>&1; then
+        bad "could not disable $1 ($dis): no cycle happened"; return 1
+    fi
     sleep "${PRECALL_SLEEP_OFF:-3}"
-    echo 0 | sudo -n tee "$dis" >/dev/null
+    if ! echo 0 | sudo -n tee "$dis" >/dev/null 2>&1; then   # try once more: a port left disabled is a dead camera
+        sleep 1
+        echo 0 | sudo -n tee "$dis" >/dev/null 2>&1 \
+            || { bad "could not RE-ENABLE $1: the port is left disabled; write 0 to $dis or replug the camera"; return 1; }
+    fi
     sleep "${PRECALL_SLEEP_ON:-7}"
 }
 
@@ -159,13 +166,13 @@ say "Kiyo at $PORT speed=$(kiyo_speed "$PORT") — $([ "$DRY" = 1 ] && echo 'dry
 
 # --- 4. fresh enumeration ---------------------------------------------------
 CYCLE_T0=$(date '+%Y-%m-%d %H:%M:%S')
-cycle_port "$PORT"
+cycle_port "$PORT" || finish
 PORT=$(find_kiyo) || { PORT=""; bad "Kiyo did not re-enumerate — physically replug it"; finish; }
 
 # --- 5. USB2 fallback? (observed 2026-06-10: SS link may not retrain) ------
 if [ "$(kiyo_speed "$PORT")" != "5000" ]; then
     warn "$([ "$DRY" = 1 ] && echo 'is' || echo 'came back') at $PORT speed=$(kiyo_speed "$PORT") (USB2 fallback) — $([ "$DRY" = 1 ] && echo 'would cycle' || echo cycling) the HS-side port to retrain SuperSpeed"
-    cycle_port "$PORT"
+    cycle_port "$PORT" || finish
     PORT=$(find_kiyo) || { PORT=""; bad "Kiyo did not re-enumerate after retrain — physically replug it"; finish; }
 fi
 
@@ -192,9 +199,13 @@ fi
 if [ "$DRY" = 1 ]; then
     say "dry run: no cycle, so no precursor window to read"
 else
-    PRECURSORS=$(journalctl -k --since "$CYCLE_T0" -q 2>/dev/null \
+    # the journal read is checked on its own: a failed read is "unknown", never "no precursors" (xreview r2 on #38)
+    JOURNAL=$(journalctl -k --since "$CYCLE_T0" -q 2>/dev/null); jrc=$?
+    PRECURSORS=$(printf '%s\n' "$JOURNAL" \
         | grep -cE "timeout: still [0-9]+ active urbs|Failed to set UVC commit control|HC died" || true)
-    if [ "${PRECURSORS:-0}" -eq 0 ]; then
+    if [ "$jrc" -ne 0 ]; then
+        bad "could not read the kernel journal (journalctl exit $jrc): precursors unknown — check dmesg before joining"
+    elif [ "${PRECURSORS:-0}" -eq 0 ]; then
         ok "no precursors during re-enumeration"
     else
         bad "$PRECURSORS precursor line(s) fired during the cycle — check dmesg before joining"
