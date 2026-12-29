@@ -55,27 +55,25 @@ uvcvideo) are required for SET_CUR on sel=3.
 
 Sel=5 is the firmware's status/acknowledgment register (8 bytes, GET_CUR).
 
-**Status byte meanings** (confirmed via DLL disassembly of `AITAPI_UpdateFW_842x`
-at VA 0x10003f2c: `cmp al, 0x82; je success_path`):
+**Status byte meanings** (from disassembly of `AITAPI_UpdateFW_842x` in the DLL and
+of the 1.5.0.1 camera firmware; `0x81` then `0x00` was also seen on a real camera
+for flashes that persisted):
 
 | Context | Byte[0] | Meaning |
 |---------|---------|---------|
 | After sel=4 size write | `0x00` | Ready for data transfer |
 | After sel=4 size write | non-zero | Error — device not ready |
-| During burn (sel=5 poll) | `0x00` | Still processing (DLL waits 100ms × 10 retries) |
-| During burn (sel=5 poll) | `0x81` | Intermediate — data received, burn in progress |
-| During burn (sel=5 poll) | `0x82` | **Burn complete** (SPI NAND write finished) |
-| Idle state | `0x80` | Idle (observed in hardware testing) |
-| After sel=4 command | `0x00` | Command acknowledged/processing |
+| During burn (sel=5 poll) | `0x81` | Busy, burn in progress |
+| During burn (sel=5 poll) | `0x00` | **Success** |
+| During burn (sel=5 poll) | `0x82` | **Burn failed**, including a header CRC mismatch |
+| Idle state | `0x80` | Idle, or the camera refused (for example, video is streaming) |
 
-**Important:** The DLL polls in a loop (`Sleep(30)` per iteration) until
-byte[0] == 0x82. Status 0x81 is an intermediate "burning in progress" state,
-NOT completion. Earlier versions of kiyo-flash.py incorrectly treated 0x81 as
-success and 0x82 as error — this was backwards.
-
-In hardware testing, firmware flash reaches 0x82 after ~14 polls (~420ms).
-IQ calibration file never reaches 0x82 (stuck at 0x81 indefinitely — see
-Normal-Mode Flash Status below).
+In the DLL, the compare at VA `0x10003f2c` (`cmp al, 0x82; je`) jumps to
+`0x10003f6d`, which shows a "Firmware burning error" message box and returns
+`0x80000001`. The loop ends successfully when the byte is `0x00`; if that shows
+on the very first poll, the DLL first waits 10 × 100ms. The firmware agrees: the
+handler at `0x278f9728` stores `0x00` if its burn routine succeeds and `0x82` if
+it fails.
 
 ### Firmware Version Query
 
@@ -191,16 +189,14 @@ All transfers target XU6 GUID `{23e49ed0-1178-4f31-ae52-d2fb8a8d3b48}`.
 
 7. **Poll GET_CUR XU6 sel=5** (8 bytes) every 30ms:
    ```
-   byte[0] == 0x82 → burn complete, SPI NAND write finished (SUCCESS)
-   byte[0] == 0x81 → intermediate, data received, burn in progress (keep polling)
-   byte[0] == 0x00 → still processing (DLL waits 100ms × 10 retries, then continues polling)
+   byte[0] == 0x81 → busy, burn in progress (keep polling)
+   byte[0] == 0x00 → success (if seen on the first poll, the DLL waits 10 × 100ms first)
+   byte[0] == 0x82 → burn failed ("Firmware burning error")
    ```
    DLL RVA: `0x10003f23` → `fcn.1000a500` (in a loop with `Sleep(30)`)
 
-   The DLL's success condition is `cmp al, 0x82; je success_path` at VA
-   0x10003f2c. It loops until byte[0] == 0x82 or timeout.
-
-**Phase 4 — Device reset (DevReset):**
+**Phase 4 — Device reset (DevReset):** `kiyo-flash.py` does not send this; replug the
+camera instead (no recovery from ROM boot mode is confirmed)
 
 8. **Device reset** — full ResetToRomBoot sequence:
    ```
@@ -286,40 +282,41 @@ Offset     Byte   Field
 ```
 Offset  Value      Meaning
 ──────────────────────────────────
-0x00:   12 04 00 EA  ARM branch instruction (vector table)
-        ...
-0x10:   F0 85 1F 00  Payload size: 0x1F85F0 (2,065,904 bytes)
-0x18:   A1 36 00 00  Unknown field 0x36A1 — NOT a standard checksum
+0x00:   B0 00        Magic (checked)
+0x02:   20 00        Header size: 32 (checked)
+0x04:   02 00        Partition count (max 5)
+0x06:   07 00 08 00  Partition types, 5 x u16: 7 = RTOS (main), 8 = RTOS_BACKUP
+        00 00 00 00 00 00  (unused slots)
+0x10:   D0 84 1F 00  Payload size: 0x1F84D0 (2,065,616 bytes)
+0x14:   01 00 00 00  Flags: bit 0 must be set, others unknown
+0x18:   A1 36        CRC-16/MCRF4XX of the payload: 0x36A1
+0x1A:   00 ...       Zero; not read by the header parser
 ```
 
-The field at offset 0x18 (`0x36A1`) was exhaustively tested against CRC16
-(AIT polynomial 0x8005), CRC32, CRC-CCITT (0x1021), byte sum, and word
-sum over multiple ranges. No match. Likely not a standard checksum, or
-computed over an unknown subset of the image.
+(The 32-byte header of the stock 1.5.0.1 `fwimage.bin`.)
+
+The checksum at 0x18 is **CRC-16/MCRF4XX**: polynomial 0x1021, reflected (0x8408),
+init 0xFFFF, no final XOR, over everything after the 32-byte header. It matches both
+the stock firmware and the IQ file. From disassembly, the camera checks it
+before erasing anything and reports `0x82` on a mismatch. The header is not covered.
 
 ### To fix
 
 Change byte at offset `0x1F570A` in fwimage.bin (or `0xa1845d` in the
 .NET ResourceSet) from `0x08` to `0x40`.
 
-**Current status (2026-04-11):** A patched firmware image has been created
-and verified (byte at 0x1F570A changed from 0x08 to 0x40). However, after
-6+ flash attempts via the normal-mode UVC XU protocol, the firmware does
-not persist to SPI NAND. The device accepts data and reports burn-complete
-(0x82) but reverts to stock after power cycle. Soft ROM boot entry is also
-locked out. Possible paths forward:
+Then update the CRC at header offset 0x18 from `0x36A1` to `0xB2B3`. With the old
+CRC, the camera rejects the image and keeps running its existing firmware.
 
-1. **Hardware ROM boot** — open the camera and ground the Sigmastar SAV630D
-   boot pin to force mask ROM boot at power-on, then use the SCSI flash path
-2. **Windows VM** — run the official Razer updater with USB passthrough to
-   confirm whether the official tool can flash (would isolate whether the
-   issue is our protocol or a device-level write lock)
-3. **Accept kernel patches** — patches 2-3 (CTRL_THROTTLE) mitigate the
-   bug at the kernel level without needing a firmware fix
+**Current status (2026-12):** normal-mode flashing works. Modified 1.5.0.1 images
+with a correct CRC were flashed to one Kiyo Pro several times. The status went
+`0x81` → `0x00`, and the changed behavior was there after a replug. This exact
+`wBytesPerInterval` edit has not been flashed yet, so its effect is unknown.
 
-**Recovery path**: If the flash fails but the mask ROM is intact, the
-device should fall into ROM boot mode (114D:8200) on next power cycle,
-allowing reflash of the original firmware via the SCSI protocol.
+**No USB recovery is confirmed.** To keep the camera's backup firmware intact, flash
+an image that lists only partition 7: set the count at 0x04 to 1 and the second type
+at 0x08 to 0. The header is not part of the CRC. Whether the bootloader falls back to
+the backup when the main copy is bad has not been tested.
 
 ## Firmware Updater Components
 
@@ -390,7 +387,7 @@ sudo python3 kiyo-flash.py probe
 sudo python3 kiyo-flash.py enter-romboot
 
 # Flash firmware via normal mode (recommended — no ROM boot needed)
-sudo python3 kiyo-flash.py flash-normal --firmware patched-fwimage.bin --iqfile iqfile.lfs
+sudo python3 kiyo-flash.py flash-normal --firmware patched-fwimage.bin
 
 # Flash firmware via ROM boot mode (for bricked devices)
 sudo python3 kiyo-flash.py flash --updater updater.bin --firmware fwimage.bin
@@ -405,11 +402,10 @@ sudo python3 kiyo-flash.py dump-flash -o backup.bin
 **Implementation:**
 - **Normal-mode flash** (`flash-normal`): Raw USB control transfers via
   `USBDEVFS_CONTROL` ioctl, detaches uvcvideo driver, sends 32-byte chunks
-  through XU6 sel=3. Two-stage protocol: Stage 1 flashes main firmware,
-  DevReset reboots device, Stage 2 flashes IQ calibration data (required —
-  `UpdateIQFile=1` in .NET ResourceSet), second DevReset activates.
+  through XU6 sel=3. Refuses an image whose header CRC is wrong. Stage 1 flashes
+  the main firmware; Stage 2 flashes IQ calibration data if `--iqfile` is given.
   Each stage: sel=4 (size) → sel=5 (ack) → sel=3 (data) → sel=4 (done)
-  → sel=5 (poll) → sleep 1s → close → fresh open → DevReset.
+  → sel=5 (poll) → sleep 1s → close → replug by hand.
 - **ROM boot entry** (`enter-romboot`): `UVCIOC_CTRL_QUERY` ioctl sending
   XU6 commands
 - **SCSI flash** (`flash`): `SG_IO` ioctl with vendor command `0xE8`,
@@ -417,21 +413,10 @@ sudo python3 kiyo-flash.py dump-flash -o backup.bin
 - **Integrity:** MD5 verification via `UFU_LOADINFO` subcode
 - **Shell access:** `UFU_RUN_CMD` subcode executes u-boot command strings
 
-**Status (2026-04-11):**
-- Normal-mode flash (`flash-normal`): **Does not persist firmware.** After
-  6+ flash attempts with progressive bug fixes, the device accepts data
-  and reports 0x82 (burn complete) for the firmware stage, but
-  wBytesPerInterval remains 8 after every power cycle. The normal-mode UVC
-  XU path appears to write to RAM only, not SPI NAND.
-  Bugs found and fixed along the way:
-  - Status byte semantics were backwards (0x82 = success, not error)
-  - IQ file needs different command codes (0x05030001, not 0x00030001)
-  - DevReset needs full ResetToRomBoot sequence (sel=4 + 500ms + sel=14)
-  - Two-stage protocol required (firmware + IQ file, `UpdateIQFile=1`)
-  - 1-second sleep after burn (matches DLL `Thread.Sleep(1000)`)
-  - Fresh USB connection for DevReset (matches Windows updater behavior)
-  Despite all fixes, IQ calibration stage never reaches 0x82 (stuck at
-  0x81 indefinitely), and firmware stage 0x82 does not persist to flash.
+**Status (2026-12):**
+- Normal-mode flash (`flash-normal`): **Works** for the main firmware, without
+  `--iqfile`. See "Current status" above for what was tested. Flashing the IQ
+  file has not been confirmed to work. Tests: `tests/test-kiyo-flash.sh`.
 - ROM boot entry (`enter-romboot`): **Does not work.** Commands are accepted
   but the device never transitions to ROM boot mode (114D:8200). Tested via
   both UVC ioctl and raw USB paths. Razer likely disabled soft ROM boot
@@ -439,37 +424,10 @@ sudo python3 kiyo-flash.py dump-flash -o backup.bin
 - SCSI protocol (`flash`): Implemented based on DongshanPI/SigmaStar-USBDownloadTool
   and OpenIPC/u-boot-sigmastar source code. Untested — requires ROM boot
   mode which is currently inaccessible.
-- **Remaining options and unexplored leads:**
-  1. **Windows VM with USB passthrough** — run the official Razer updater
-     against the real device to confirm whether the USB flash path works at
-     all. win11 KVM VM is available with USB passthrough configured. This
-     would definitively answer whether our protocol is wrong or the device
-     rejects all USB flash attempts.
-  2. **Hardware ROM boot** — open the camera, ground the Sigmastar SAV630D
-     boot pin to force mask ROM boot at power-on, then flash via SCSI path.
-  3. **Alternative DLL command codes** — only `AITAPI_UpdateFW_842x`
-     (`0x00030001`) was tested. The DLL exports other flash functions with
-     different Phase 1 command codes that may target different flash banks:
-     - `AITAPI_UpdateFlash` uses `0x00000001` — possibly a raw flash write
-     - `AITUVCEXT_UpdateFW_with_progressEx` uses `0x01000001` — unknown variant
-     - `AITUVCEXT_UpdateFW_Vision` uses a 10-second fixed timeout instead
-       of polling — may be the correct path for vision/camera SoCs
-  4. **Trace `AITDLL.dll UpdateDeviceFlash`** — the .NET app calls through
-     `AITDLL.dll` (VA `0x1005f7fa`) before reaching `AitUVCExtApi.dll`.
-     AITDLL may have pre/post steps (version checks, flash unlock commands,
-     bank selection) that we haven't analyzed. This is a separate DLL from
-     AitUVCExtApi and may contain the missing piece.
-  5. **Version/same-firmware check** — the device might reject writes when
-     the incoming firmware matches the running version. We're flashing
-     v1.5.0.1 over v1.5.0.1 (with one byte changed). A version header
-     check could silently skip the NAND write.
-  6. **Accept kernel patches** — patches 2-3 (CTRL_THROTTLE + device quirks)
-     mitigate the bug at the kernel level and are already under review upstream.
 
-**Risk:** ROM boot mode (114D:8200) provides a recovery path — the mask ROM
-in the SoC presents a USB boot interface regardless of flash contents. Per
-DEFCON 33 BadCam research, Sigmastar webcams generally lack firmware signature
-verification, making reflash viable if the ROM boot pathway works.
+**Risk:** a bad flash can brick the camera. Soft ROM boot entry does not work, so the
+SCSI path is untested. Per DEFCON 33 BadCam research, Sigmastar webcams generally lack
+firmware signature verification; the CRC is the only image check seen here.
 
 ## Firmware Extraction
 

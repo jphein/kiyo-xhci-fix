@@ -69,11 +69,10 @@ SET_CUR XU6 sel=4 (8 bytes): phase3_cmd as LE u32 + 4 zero bytes
 
 Poll GET_CUR XU6 sel=5 (8 bytes) every 30ms:
   → bmRequestType=0xA1, bRequest=0x81, wValue=0x0500, wIndex=0x0600, wLength=0x0008
-  → Wait for byte[0] == 0x82 (burn complete / success)
-  → 0x81 = intermediate (burn in progress), 0x00 = processing (retry with 100ms delay)
+  → 0x81 = busy (keep polling), 0x00 = success, 0x82 = burn failed
 ```
 
-#### Phase 4 — Device Reset (full ResetToRomBoot)
+#### Phase 4 — Device Reset (full ResetToRomBoot; not sent by kiyo-flash.py)
 ```
 Step 1: SET_CUR XU6 sel=4 (8 bytes): [0x16, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
   → bmRequestType=0x21, bRequest=0x01, wValue=0x0400, wIndex=0x0600, wLength=0x0008
@@ -123,7 +122,7 @@ Where:
 1. **Phase 1 data correctness**: Verify `0x30001` header and firmware size match
 2. **Phase 2 chunk count**: Compare total SET_CUR sel=3 count vs expected `ceil(fw_len/32)`
 3. **Phase 2 data content**: First and last chunks should match firmware file bytes
-4. **Phase 3 completion byte**: What does sel=5 status read return? 0x00 processing, 0x82 error, else done
+4. **Phase 3 completion byte**: What does sel=5 status read return? 0x81 busy, 0x00 success, 0x82 burn failed
 5. **Phase 4 timing**: Does the reset go out? Does device disconnect cleanly?
 6. **Missing transfers**: Are any phases missing or reordered vs the DLL sequence?
 7. **STALL responses**: Does sel=3 GET_CUR STALL? Does the tool handle it?
@@ -196,7 +195,7 @@ grep -c "21 01 00 03 00 06" /tmp/kiyo-usbmon.txt # Count data chunks
 
 1. **Does Phase 1 send the correct header?** Firmware: `0x30001`, IQ: `0x5030001`.
 2. **Are all data chunks sent?** Count should be `ceil(fw_len / 32)`.
-3. **What does the device respond to status reads?** 0x81 = burning, 0x82 = done, 0x00 = processing.
+3. **What does the device respond to status reads?** 0x81 = busy, 0x00 = success, 0x82 = burn failed.
 4. **Does the completion signal use the right command code?** Firmware: `0x30101`, IQ: `0x5030101`.
 5. **Is the reset command received before device disconnects?**
 6. **Any NAK/STALL on control transfers?** Could indicate the device is rejecting commands.
@@ -206,6 +205,7 @@ grep -c "21 01 00 03 00 06" /tmp/kiyo-usbmon.txt # Count data chunks
 All questions above have been answered through 6+ flash attempts:
 - Phase 1 headers are correct (confirmed via usbmon wire capture)
 - All data chunks are sent and patched byte 0x40 reaches device at correct position
-- Firmware stage reaches 0x82 after ~14 polls; IQ stage never reaches 0x82 (stuck at 0x81)
+- Firmware stage reached 0x82 after ~14 polls (burn **failed**, see below); IQ stage was still at 0x81 (busy) when polling stopped
 - Reset commands are accepted but do not cause device reboot
-- **Conclusion:** Normal-mode UVC XU flash does not persist to SPI NAND on this device
+- **Conclusion:** the camera rejected the image, most likely because its header CRC was not
+  updated. With a correct CRC, normal-mode flashing persists; see [`README.md`](README.md)

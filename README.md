@@ -410,9 +410,9 @@ The camera's firmware (Sigmastar SAV630D, built by AIT) has a **USB descriptor s
 
 The bug byte is at offset `0x1F570A` in the raw firmware image (`fwimage.bin`) and at offset `0xa1845d` in the .NET ResourceSet (`DeviceUpdater.resources`).
 
-A Linux firmware tool ([`firmware-analysis/kiyo-flash.py`](firmware-analysis/kiyo-flash.py)) implements the reverse-engineered UVC Extension Unit protocol — the same protocol used by the official Windows updater. The tool sends firmware in 32-byte chunks through XU6 selector 3, using raw USB control transfers to bypass the Linux UVC driver's descriptor validation (sel=3 is marked GET-only but the device accepts SET_CUR). ROM boot mode recovery via SCSI is also implemented as a fallback.
+A Linux firmware tool ([`firmware-analysis/kiyo-flash.py`](firmware-analysis/kiyo-flash.py)) implements the reverse-engineered UVC Extension Unit protocol — the same protocol used by the official Windows updater. The tool sends firmware in 32-byte chunks through XU6 selector 3, using raw USB control transfers to bypass the Linux UVC driver's descriptor validation (sel=3 is marked GET-only but the device accepts SET_CUR). ROM boot mode flashing via SCSI is also implemented, but untested.
 
-**Flash status (2026-04-11):** After extensive testing (6+ attempts with progressive bug fixes), the normal-mode UVC XU flash path does NOT persist firmware on this device. The device accepts data and reports burn-complete (status 0x82) but wBytesPerInterval remains 8 after power cycle. The soft ROM boot entry path is also locked out in production firmware. A firmware-level fix would require either hardware ROM boot (grounding the SoC boot pin) or a Windows VM with USB passthrough to test the official updater. See [`firmware-analysis/README.md`](firmware-analysis/README.md) for the full protocol documentation and findings.
+**Flash status (2026-12):** Normal-mode flashing works: modified 1.5.0.1 images flashed to one Kiyo Pro persist across a replug. The image header holds a CRC-16/MCRF4XX of the payload, which must be updated after any edit; status `0x00` means success and `0x82` means the burn failed. No USB recovery from a bad flash is confirmed. See [`firmware-analysis/README.md`](firmware-analysis/README.md) for the protocol, image header and risks. Tests: `tests/test-kiyo-flash.sh`.
 
 ## Upstream Status
 
