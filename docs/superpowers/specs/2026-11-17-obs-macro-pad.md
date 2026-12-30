@@ -138,13 +138,13 @@ key down). A second press while an action is still running is dropped, not queue
   (Companion's generic-http always sends `{}`; one decimal Content-Length of 256 bytes at most, else 400/413,
   never a Transfer-Encoding), 8 connections at once (more get 503 at once), a client that has
   not finished its request head and body 10 s after connecting is dropped (an absolute deadline, trickling does not help;
-  a running verb is not limited by it). Unit sandbox: `ProtectSystem=strict`, `PrivateTmp`, `NoNewPrivileges`, `RestrictSUIDSGID`,
-  `RestrictRealtime`, `LockPersonality`, `ProtectControlGroups`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`,
-  `SystemCallArchitectures=native`; `camera-mode` runs as a transient user unit outside it
+  a running verb is not limited by it). Unit limits: `NoNewPrivileges`, `RestrictSUIDSGID`,
+  `RestrictRealtime`, `LockPersonality`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`,
+  `SystemCallArchitectures=native`; `camera-mode` runs as its own transient user unit
   (`OBS_MACRO_PAD_ESCAPE=systemd-run`) because its wedge recovery is `sudo tee` into sysfs; accepted limit: that
-  escape is delegation through the user manager, not a boundary against a compromised daemon (the sandbox
-  contains the HTTP path, which exposes only the verb allow-list, not a process takeover). Measured and NOT
-  used: `ProtectHome`/`ReadOnlyPaths=%h` leave home writable in a user unit here. Rollback:
+  escape is delegation through the user manager, not a boundary against a compromised daemon (the
+  HTTP path exposes only the verb allow-list). There is no filesystem sandbox: a user unit gets no mount namespace here, so
+  `ProtectSystem`, `PrivateTmp`, `ProtectControlGroups` and `ProtectHome` do nothing (removed 2026-12-30). Rollback:
   `systemctl --user disable --now obs-macro-pad-serve.service` + drop the enable/restart lines from `install.sh`.
 
 ## 6. Tests (pytest, `tests/test_obs_macro_pad.py`, run on katana)

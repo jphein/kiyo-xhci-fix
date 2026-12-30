@@ -175,13 +175,12 @@ class Actions:
         if self.dry_run:
             return 0, f"would run: {' '.join(argv)}"
         if argv[0] == "camera-mode" and ESCAPE == "systemd-run":
-            # The serve unit is sandboxed (ProtectSystem=strict, NoNewPrivileges …); camera-mode's wedge recovery
+            # The serve unit has NoNewPrivileges; camera-mode's wedge recovery
             # is reset-camera.sh = `sudo tee` into sysfs, impossible in there. It runs as its own transient user
-            # unit instead (the user bus is reachable from the sandbox), output piped back, exit code propagated,
+            # unit instead (the user bus is reachable from in there), output piped back, exit code propagated,
             # and it dies on its own a little before our timeout would abandon it. Accepted limit (xreview on
             # PR 33): this is delegation, not a boundary. A compromised daemon can ask the user manager for any
-            # unsandboxed unit; the sandbox contains the HTTP path and the OBS/PipeWire work, not a takeover of
-            # the process itself. The HTTP path exposes only parse_verb's allow-list, never a command.
+            # unit, and there is no filesystem sandbox around this one. The HTTP path exposes only parse_verb's allow-list, never a command.
             argv = ("systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect",
                     f"--property=RuntimeMaxSec={max(int(timeout) - 10, 10)}", "--") + argv
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)

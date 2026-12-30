@@ -14,26 +14,23 @@ Restart=on-failure
 # exit 2 = refused to serve (non-loopback bind, token file missing or not 0600): a config error stays stopped
 RestartPreventExitStatus=2
 RestartSec=3
-# Sandbox (xreview on PR 29), each setting measured in a transient user unit on katana 2026-11-18:
-#   ProtectSystem=strict  /usr and /etc read-only (touch fails); /dev /proc /sys untouched (the Kiyo, nvpoca).
+# Limits (xreview on PR 29). There is NO filesystem sandbox: with kernel.apparmor_restrict_unprivileged_userns=1 a user
+# unit gets no mount namespace, so ProtectSystem, PrivateTmp and ProtectControlGroups did nothing and are gone (2026-12-30).
+# The 11-18 check that seemed to prove ProtectSystem (touch in /usr fails) fails for this user in any unit.
 #   NoNewPrivileges       nothing in here gains privileges; camera-mode's wedge recovery (reset-camera.sh =
 #                         `sudo tee` into sysfs) cannot run in here, so camera-mode runs as its own transient user
 #                         unit (OBS_MACRO_PAD_ESCAPE=systemd-run below); wpctl, busctl --user, journalctl --user,
 #                         the OBS websocket and ~/.local/state writes all work in here.
-#   Not set: ProtectHome / ReadOnlyPaths=%h (measured ineffective in a user unit here: home stayed writable);
-#   ProtectClock / ProtectKernelLogs / ProtectKernelModules (fail with exit 218 in a user unit).
+#   The Restrict* lines, LockPersonality and SystemCallArchitectures are seccomp filters and do hold in a user unit.
 #   Accepted limit: the camera-mode escape is delegation through the user manager, not a boundary; a compromised
-#   daemon could start any unsandboxed transient unit. The sandbox contains the HTTP path, not a process takeover.
+#   daemon could start any transient unit. What bounds the HTTP path is the token and the verb allow-list.
 #   The 10 s HTTP timeout is an absolute deadline for the request head and body (a watchdog shuts the socket); a
 #   verb (camera-mode ~20 s) is not limited by it. A body (Companion always sends '{}') is read and dropped, 256
 #   bytes at most, never used.
-ProtectSystem=strict
-PrivateTmp=yes
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
 LockPersonality=yes
-ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 Environment=OBS_MACRO_PAD_ESCAPE=systemd-run
