@@ -468,6 +468,19 @@ SRV=$!; sleep 1.5
 [ "$(grep -c 'companion push failed' "$FX/daemon")" = 1 ] && ok "Companion down -> logged once" || bad "$(cat $FX/daemon)"
 kill $SRV; wait $SRV 2>/dev/null
 
+echo "== the units claim no sandbox a user unit does not get =="
+# With kernel.apparmor_restrict_unprivileged_userns=1 a user unit gets no mount namespace: these start cleanly and do nothing
+VOID='^(Protect[A-Za-z]+|(ReadWrite|ReadOnly|Inaccessible|Bind|BindReadOnly)Paths|PrivateTmp|PrivateDevices|TemporaryFileSystem)='
+for u in obs-macro-pad obs-macro-pad-serve; do
+    f="$ROOT/katana-av/$u.service"
+    if [ ! -s "$f" ]; then bad "$u.service is missing"; continue; fi
+    v="$(grep -E "$VOID" "$f" | tr '\n' ' ')"
+    [ -z "$v" ] && ok "$u.service: none" || bad "$u.service: $v"
+done
+for k in NoNewPrivileges=yes RestrictSUIDSGID=yes RestrictRealtime=yes LockPersonality=yes SystemCallArchitectures=native; do
+    grep -qx "$k" "$ROOT/katana-av/obs-macro-pad-serve.service" && ok "serve keeps $k" || bad "serve lost $k"
+done
+
 echo
 [ "$fail" = 0 ] && echo "ALL OK" || echo "$fail FAILED"
 exit $(( fail > 0 ))
