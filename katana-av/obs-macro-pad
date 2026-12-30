@@ -59,7 +59,7 @@ TOKEN_FILE = pathlib.Path(os.environ.get("OBS_MACRO_PAD_TOKEN_FILE", HOME / ".co
 HTTP_WORKERS = int(os.environ.get("OBS_MACRO_PAD_WORKERS", "8"))      # concurrent connections; more get 503 at once
 HTTP_TIMEOUT = float(os.environ.get("OBS_MACRO_PAD_HTTP_TIMEOUT", "10"))   # seconds a client may stall a worker
 BODY_MAX = int(os.environ.get("OBS_MACRO_PAD_BODY_MAX", "256"))   # a body is read and dropped, never used; larger = 413
-ESCAPE = os.environ.get("OBS_MACRO_PAD_ESCAPE", "")   # "systemd-run": camera-mode runs outside the unit's sandbox
+ESCAPE = os.environ.get("OBS_MACRO_PAD_ESCAPE", "")   # "systemd-run": camera-mode runs outside the serve unit
 PUSH_EVERY = float(os.environ.get("OBS_MACRO_PAD_PUSH_S", "5"))
 RESYNC_EVERY = int(os.environ.get("OBS_MACRO_PAD_RESYNC_N", "6"))   # re-read Companion every 6th cycle (30 s)
 DEFAULT_MAP = HERE / "obs-macro-pad.json"
@@ -180,7 +180,8 @@ class Actions:
             # unit instead (the user bus is reachable from in there), output piped back, exit code propagated,
             # and it dies on its own a little before our timeout would abandon it. Accepted limit (xreview on
             # PR 33): this is delegation, not a boundary. A compromised daemon can ask the user manager for any
-            # unit, and there is no filesystem sandbox around this one. The HTTP path exposes only parse_verb's allow-list, never a command.
+            # unit, and no filesystem sandbox surrounds this one (a user unit gets no mount namespace here). The HTTP path
+            # exposes only parse_verb's allow-list, never a command.
             argv = ("systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect",
                     f"--property=RuntimeMaxSec={max(int(timeout) - 10, 10)}", "--") + argv
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)

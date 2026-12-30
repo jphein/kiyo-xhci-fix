@@ -15,7 +15,10 @@ Restart=on-failure
 RestartPreventExitStatus=2
 RestartSec=3
 # Limits (xreview on PR 29). There is NO filesystem sandbox: with kernel.apparmor_restrict_unprivileged_userns=1 a user
-# unit gets no mount namespace, so ProtectSystem, PrivateTmp and ProtectControlGroups did nothing and are gone (2026-12-30).
+# unit gets no mount namespace, so ProtectSystem, PrivateTmp and ProtectControlGroups protected no file. They did put the unit
+# in its own user namespace, where any process of the same user can read its memory, the token included (measured on gpu0,
+# 2026-12-30, ptrace_scope=1; without them yama refuses). This unit holds a token, so they are gone, and PrivateUsers= (same
+# effect) stays out.
 # The 11-18 check that seemed to prove ProtectSystem (touch in /usr fails) fails for this user in any unit.
 #   NoNewPrivileges       nothing in here gains privileges; camera-mode's wedge recovery (reset-camera.sh =
 #                         `sudo tee` into sysfs) cannot run in here, so camera-mode runs as its own transient user

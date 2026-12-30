@@ -144,7 +144,9 @@ key down). A second press while an action is still running is dropped, not queue
   (`OBS_MACRO_PAD_ESCAPE=systemd-run`) because its wedge recovery is `sudo tee` into sysfs; accepted limit: that
   escape is delegation through the user manager, not a boundary against a compromised daemon (the
   HTTP path exposes only the verb allow-list). There is no filesystem sandbox: a user unit gets no mount namespace here, so
-  `ProtectSystem`, `PrivateTmp`, `ProtectControlGroups` and `ProtectHome` do nothing (removed 2026-12-30). Rollback:
+  `ProtectSystem`, `PrivateTmp`, `ProtectControlGroups` and `ProtectHome` protect no file. They do put the unit in its own
+  user namespace, where any process of the same user can read its memory. The unit holds the token, so they were removed
+  on 2026-12-30 and `PrivateUsers` stays out. Rollback:
   `systemctl --user disable --now obs-macro-pad-serve.service` + drop the enable/restart lines from `install.sh`.
 
 ## 6. Tests (pytest, `tests/test_obs_macro_pad.py`, run on katana)
