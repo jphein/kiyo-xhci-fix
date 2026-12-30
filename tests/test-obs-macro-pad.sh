@@ -92,7 +92,7 @@ echo "$LOG" | grep -q "^camera-mode fast" && ! echo "$LOG" | grep -q "systemd-ru
 OBS_MACRO_PAD_ESCAPE=systemd-run run "$T/m2" do camera-mode hdr
 echo "$LOG" | grep -q "^systemd-run --user --quiet --wait --pipe --collect --property=RuntimeMaxSec=170" && echo "$LOG" | grep -q "^camera-mode hdr" && [ "$RC" = 0 ] && ok "OBS_MACRO_PAD_ESCAPE=systemd-run: camera-mode runs as a transient user unit (RuntimeMaxSec=170), exit code kept" || bad "rc=$RC $LOG"
 OBS_MACRO_PAD_ESCAPE=systemd-run run "$T/m2" do scene plain
-echo "$LOG" | grep -q "systemd-run" && bad "scene escaped the sandbox: $LOG" || ok "only camera-mode escapes; camera-scene stays in the sandbox"
+echo "$LOG" | grep -q "systemd-run" && bad "scene escaped the sandbox: $LOG" || ok "only camera-mode escapes; camera-scene stays in the unit"
 
 echo "M3 lock: held by someone else (ha's restart window) -> backed off, nothing run, exit 4"
 # the holder is one process with no child (flock(1) forks: killing it leaves its child holding the fd)
@@ -467,6 +467,21 @@ PATH="$SHIM:$PATH" FX="$FX" COMPANION_URL="http://127.0.0.1:$CPORT" OBS_MACRO_PA
 SRV=$!; sleep 1.5
 [ "$(grep -c 'companion push failed' "$FX/daemon")" = 1 ] && ok "Companion down -> logged once" || bad "$(cat $FX/daemon)"
 kill $SRV; wait $SRV 2>/dev/null
+
+echo "== the units keep their memory closed to the user's other processes =="
+# The serve unit holds a token. In a user unit these lines build no mount namespace (kernel.apparmor_restrict_unprivileged_userns=1),
+# but each one, like PrivateUsers=, puts the unit in its own user namespace, where any process of the same user can read its
+# memory. Measured by realmwatch's CHECK user-unit-sandbox (Flow 971f6aa7).
+OPENS='^[[:space:]]*(Protect[A-Za-z]+|(ReadWrite|ReadOnly|Inaccessible|Bind|BindReadOnly)Paths|PrivateTmp|PrivateDevices|PrivateUsers|TemporaryFileSystem)[[:space:]]*='
+for u in obs-macro-pad obs-macro-pad-serve; do
+    f="$ROOT/katana-av/$u.service"
+    if [ ! -s "$f" ]; then bad "$u.service is missing"; continue; fi
+    v="$(grep -E "$OPENS" "$f" | tr '\n' ' ')"
+    [ -z "$v" ] && ok "$u.service: none" || bad "$u.service: $v"
+done
+for k in NoNewPrivileges=yes RestrictSUIDSGID=yes RestrictRealtime=yes LockPersonality=yes SystemCallArchitectures=native; do
+    grep -qx "$k" "$ROOT/katana-av/obs-macro-pad-serve.service" && ok "serve keeps $k" || bad "serve lost $k"
+done
 
 echo
 [ "$fail" = 0 ] && echo "ALL OK" || echo "$fail FAILED"
